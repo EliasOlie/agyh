@@ -36,7 +36,7 @@ jobs:
       - name: List artifacts
         run: ls -l dist/*.tar.gz dist/*.zip dist/checksums.txt
       - if: github.event_name == 'push'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/*.tar.gz
