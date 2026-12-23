@@ -62,6 +62,8 @@ func init() {
 			args: "<id> <project> [note]", help: "save a session into a project / salvar sessão em um projeto", run: cmdSave},
 		{names: []string{"new", "novo"}, aliases: []string{"run", "iniciar"},
 			args: "[agent] [@workspace] <prompt>", help: "start a headless agent task / iniciar tarefa em background", run: cmdNew},
+		{names: []string{"reply", "responder"}, aliases: []string{"r", "continuar", "continue", "followup", "follow"},
+			args: "<id> <prompt>", help: "send a follow-up to a session / continuar uma sessão", run: cmdReply},
 		{names: []string{"ws"}, aliases: []string{"cd", "workspaces"},
 			help: "workspaces available to /new / workspaces disponíveis", run: cmdWorkspaces},
 		{names: []string{"pending", "pendentes"}, aliases: []string{"fila"},
@@ -132,6 +134,9 @@ func cmdSave(ctx context.Context, b *Bridge, m Markup, rest string) string {
 }
 func cmdNew(ctx context.Context, b *Bridge, m Markup, rest string) string {
 	return b.newSession(ctx, m, rest)
+}
+func cmdReply(ctx context.Context, b *Bridge, m Markup, rest string) string {
+	return b.replySession(ctx, m, rest)
 }
 func cmdWorkspaces(_ context.Context, b *Bridge, m Markup, _ string) string { return b.workspaces(m) }
 func cmdPending(_ context.Context, b *Bridge, m Markup, _ string) string    { return b.pending(m) }
@@ -341,16 +346,30 @@ func (b *Bridge) newSession(ctx context.Context, m Markup, rest string) string {
 	}
 	attached := b.attached.take()
 	argv := runnerArgv(b.cfg.Runners[agent], prompt, attached)
+	timeout, warnBefore := b.runLimits()
 	go func() {
-		runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		runCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
+		if warnBefore > 0 && timeout > warnBefore {
+			warnTimer := time.AfterFunc(timeout-warnBefore, func() {
+				b.Broadcast(context.Background(), func(m Markup) string {
+					return fmt.Sprintf("⏳ %s em %s está perto do limite de %s e será encerrada em %s se não terminar.",
+						m.Bold(agent), m.Code(shortWS(dir)), formatDurationShort(timeout), formatDurationShort(warnBefore))
+				})
+			})
+			defer warnTimer.Stop()
+		}
 		start := time.Now()
 		out, err := b.runner.Run(runCtx, dir, argv)
 		took := time.Since(start).Round(time.Second)
 		b.Broadcast(context.Background(), func(m Markup) string {
 			status := "✅ " + m.Bold(agent) + " finished"
 			if err != nil {
-				status = "❌ " + m.Bold(agent) + " failed: " + m.Escape(err.Error())
+				if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+					status = fmt.Sprintf("⏱️ %s encerrada após limite de %s", m.Bold(agent), formatDurationShort(timeout))
+				} else {
+					status = "❌ " + m.Bold(agent) + " failed: " + m.Escape(err.Error())
+				}
 			}
 			return fmt.Sprintf("%s in %s (%s)\n\n%s", status, m.Escape(shortWS(dir)), took, m.Markdown(tail(out, 3000)))
 		})
@@ -360,6 +379,173 @@ func (b *Bridge) newSession(ctx context.Context, m Markup, rest string) string {
 		with = fmt.Sprintf(" with %d file(s) from your phone", len(attached))
 	}
 	return fmt.Sprintf("🚀 Started %s in %s%s. I'll send the result here.", m.Bold(agent), m.Escape(shortWS(dir)), with)
+}
+
+// replySession parses "/reply <id> <prompt>" (or a Telegram swipe-reply on a
+// session notification) and sends a follow-up to the existing session.
+func (b *Bridge) replySession(ctx context.Context, m Markup, rest string) string {
+	ref, prompt, ok := strings.Cut(strings.TrimSpace(rest), " ")
+	prompt = strings.TrimSpace(prompt)
+	if !ok || ref == "" || prompt == "" {
+		return "Usage / Uso: /reply <id> <prompt> (or reply directly to a session message / ou responda direto na mensagem da sessão)"
+	}
+	sess, err := b.resolve(ctx, ref)
+	if err != nil {
+		return m.Escape(err.Error())
+	}
+	attached := b.attached.take()
+	fullPrompt := formatFollowupPrompt(prompt, attached)
+	argv, err := followupArgv(sess, prompt, attached)
+	if err != nil {
+		return m.Escape(err.Error())
+	}
+	shortID := sess.ShortID()
+	badge := agentEmoji(sess.Agent)
+	with := ""
+	if len(attached) > 0 {
+		with = fmt.Sprintf(" (+%d arquivo(s))", len(attached))
+	}
+
+	var live LiveSession
+	openOnPC := false
+	if b.liveSession != nil {
+		live, openOnPC = b.liveSession(sess.Agent, sess.ID)
+	}
+	if openOnPC && live.Busy() {
+		b.EnqueueFollowup(sess.Agent, sess.ID, fullPrompt)
+		return fmt.Sprintf("📥 %s %s (%s) está trabalhando no PC (PID %d). Mensagem na fila — será entregue à sessão aberta assim que a tarefa atual terminar%s.",
+			badge, m.Bold(sess.Agent), m.Code(shortID), live.PID, with)
+	}
+
+	dir := sess.Workspace
+	if dir != "" {
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+			dir = ""
+		}
+	}
+	if dir == "" {
+		if len(b.cfg.Workspaces) > 0 {
+			dir = b.cfg.Workspaces[0]
+		} else {
+			dir, _ = os.UserHomeDir()
+		}
+	}
+	timeout, warnBefore := b.runLimits()
+	go func() {
+		runCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		if warnBefore > 0 && timeout > warnBefore {
+			warnTimer := time.AfterFunc(timeout-warnBefore, func() {
+				b.Broadcast(context.Background(), func(m Markup) string {
+					return fmt.Sprintf("⏳ %s %s (%s) em %s está perto do limite de %s e será encerrada em %s se não terminar.",
+						badge, m.Bold(sess.Agent), m.Code(shortID), m.Code(shortWS(dir)), formatDurationShort(timeout), formatDurationShort(warnBefore))
+				})
+			})
+			defer warnTimer.Stop()
+		}
+		start := time.Now()
+		out, err := b.runner.Run(runCtx, dir, argv)
+		took := time.Since(start).Round(time.Second)
+		b.kickSync()
+		b.Broadcast(context.Background(), func(m Markup) string {
+			header := fmt.Sprintf("✅ %s %s · %s · %s", badge, m.Bold(sess.Agent), m.Code(shortWS(dir)), took)
+			if err != nil {
+				if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+					header = fmt.Sprintf("⏱️ %s %s encerrada após limite de %s · %s · %s",
+						badge, m.Bold(sess.Agent), formatDurationShort(timeout), m.Code(shortWS(dir)), took)
+				} else {
+					header = fmt.Sprintf("❌ %s %s falhou · %s · %s\n%s", badge, m.Bold(sess.Agent), m.Code(shortWS(dir)), took, m.Escape(err.Error()))
+				}
+			}
+			var sb strings.Builder
+			sb.WriteString(header)
+			if sess.Title != "" {
+				sb.WriteString("\n" + m.Escape(model.Truncate(sess.Title, 100)))
+			}
+			if body := tail(out, 3200); body != "" {
+				sb.WriteString("\n\n" + m.Markdown(body))
+			}
+			sb.WriteString("\n\n────────────────────\n↩️ Responda para continuar · " + m.Code("agyh resume "+shortID))
+			return sb.String()
+		})
+	}()
+	msg := fmt.Sprintf("↩️ Enviado para %s %s (%s) em %s%s…",
+		badge, m.Bold(sess.Agent), m.Code(shortID), m.Code(shortWS(dir)), with)
+	if openOnPC {
+		msg += fmt.Sprintf("\n⚠️ Sessão ainda está aberta no PC (parada, PID %d) — rodando em paralelo.", live.PID)
+	}
+	return msg
+}
+
+func (b *Bridge) runLimits() (timeout, warnBefore time.Duration) {
+	timeout = b.runTimeout
+	if timeout <= 0 {
+		timeout = 3 * time.Hour
+	}
+	warnBefore = b.runWarnBefore
+	if warnBefore < 0 {
+		warnBefore = 0
+	}
+	return timeout, warnBefore
+}
+
+func formatDurationShort(d time.Duration) string {
+	if d >= time.Hour && d%time.Hour == 0 {
+		return fmt.Sprintf("%dh", int(d/time.Hour))
+	}
+	if d >= time.Minute && d%time.Minute == 0 {
+		return fmt.Sprintf("%dmin", int(d/time.Minute))
+	}
+	return d.Round(time.Second).String()
+}
+
+func formatFollowupPrompt(prompt string, paths []string) string {
+	if len(paths) == 0 {
+		return prompt
+	}
+	prompt += "\n\nFiles I sent from my phone (read them from these paths):"
+	for _, p := range paths {
+		prompt += "\n- " + p
+	}
+	return prompt
+}
+
+func agentEmoji(agent string) string {
+	switch agent {
+	case "claude":
+		return "🟣"
+	case "agy":
+		return "⚡"
+	case "codex":
+		return "🟢"
+	default:
+		return "🤖"
+	}
+}
+
+func followupArgv(sess model.Session, prompt string, paths []string) ([]string, error) {
+	prompt = formatFollowupPrompt(prompt, paths)
+	var argv []string
+	switch sess.Agent {
+	case "claude":
+		argv = []string{"claude", "--resume", sess.ID, "--dangerously-skip-permissions", "-p", prompt}
+	case "agy":
+		argv = []string{"agy", "--conversation", sess.ID, "--dangerously-skip-permissions", "-p", prompt}
+	case "codex":
+		argv = []string{"codex", "exec", "resume", sess.ID, prompt}
+	default:
+		return nil, fmt.Errorf("follow-up is not supported for agent %q", sess.Agent)
+	}
+	if sess.Agent == "claude" || sess.Agent == "agy" {
+		seen := map[string]bool{}
+		for _, p := range paths {
+			if d := filepath.Dir(p); !seen[d] {
+				seen[d] = true
+				argv = append(argv, "--add-dir", d)
+			}
+		}
+	}
+	return argv, nil
 }
 
 func (b *Bridge) defaultRunner() string {

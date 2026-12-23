@@ -651,7 +651,7 @@ func TestStopHookNotifiesAndRefreshesIndex(t *testing.T) {
 	if !fb.markdown[0] {
 		t.Fatal("the stop notification must be sent as Markdown")
 	}
-	for _, want := range []string{"✅ **claude** finished in `/work/pix`", "_Pix webhook_", "idempotência", "`agyh resume aaaa1111`"} {
+	for _, want := range []string{"✅ 🟣 **claude** · `/work/pix`", "_Pix webhook_", "idempotência", "`agyh resume aaaa1111`"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("notification is missing %q:\n%s", want, text)
 		}
@@ -674,6 +674,44 @@ func TestStopHookNotifiesAndRefreshesIndex(t *testing.T) {
 	writeConfig(t, map[string]any{"bridge": map[string]any{"addr": closedAddr(t), "secret": "s"}})
 	if _, err := run(t, string(in), "hook", "stop"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStopHookDeliversQueuedFollowup(t *testing.T) {
+	_, pixPath := env(t)
+	notified := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/followups/pop":
+			_ = json.NewEncoder(w).Encode(map[string]string{"prompt": "Voz 1 ok"})
+		case "/v1/notify":
+			notified = true
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	writeConfig(t, map[string]any{"bridge": map[string]any{"addr": strings.TrimPrefix(srv.URL, "http://"), "secret": "s3cr3t"}})
+
+	in, _ := json.Marshal(map[string]string{"session_id": pixID, "cwd": "/work/pix", "transcript_path": pixPath,
+		"hook_event_name": "Stop"})
+	out, err := run(t, string(in), "hook", "stop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp struct {
+		Decision string `json:"decision"`
+		Reason   string `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("expected Stop block JSON, got %q (%v)", out, err)
+	}
+	if resp.Decision != "block" || !strings.Contains(resp.Reason, "Voz 1 ok") {
+		t.Fatalf("unexpected stop output: %+v", resp)
+	}
+	if notified {
+		t.Fatal("must not send finished notification when delivering a queued follow-up")
 	}
 }
 

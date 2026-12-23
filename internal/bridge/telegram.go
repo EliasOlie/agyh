@@ -11,8 +11,10 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/EliasOlie/agyh/internal/chatfmt"
@@ -80,10 +82,11 @@ type tgChat struct {
 }
 
 type tgMessage struct {
-	MessageID int64  `json:"message_id"`
-	Chat      tgChat `json:"chat"`
-	Text      string `json:"text"`
-	From      TgUser `json:"from"`
+	MessageID int64      `json:"message_id"`
+	Chat      tgChat     `json:"chat"`
+	Text      string     `json:"text"`
+	From      TgUser     `json:"from"`
+	ReplyTo   *tgMessage `json:"reply_to_message"`
 	// Files sent from the phone.
 	Caption  string   `json:"caption"`
 	Document *tgFile  `json:"document"`
@@ -267,10 +270,53 @@ func (c *TelegramClient) FirstChat(ctx context.Context) (chatID int64, from TgUs
 type Telegram struct {
 	client *TelegramClient
 	chatID int64
+
+	msgMu       sync.RWMutex
+	msgSessions map[int64]string
+	msgOrder    []int64
 }
 
 func NewTelegram(client *TelegramClient, chatID int64) *Telegram {
 	return &Telegram{client: client, chatID: chatID}
+}
+
+func (t *Telegram) rememberSession(msgID int64, ref string) {
+	if msgID == 0 || ref == "" {
+		return
+	}
+	t.msgMu.Lock()
+	defer t.msgMu.Unlock()
+	if t.msgSessions == nil {
+		t.msgSessions = make(map[int64]string)
+	}
+	if _, exists := t.msgSessions[msgID]; !exists {
+		t.msgOrder = append(t.msgOrder, msgID)
+		if len(t.msgOrder) > 500 {
+			old := t.msgOrder[0]
+			t.msgOrder = t.msgOrder[1:]
+			delete(t.msgSessions, old)
+		}
+	}
+	t.msgSessions[msgID] = ref
+}
+
+func (t *Telegram) lookupSession(msgID int64) string {
+	if msgID == 0 {
+		return ""
+	}
+	t.msgMu.RLock()
+	defer t.msgMu.RUnlock()
+	return t.msgSessions[msgID]
+}
+
+func (t *Telegram) sessionRefForReply(reply *tgMessage) string {
+	if reply == nil {
+		return ""
+	}
+	if ref := t.lookupSession(reply.MessageID); ref != "" {
+		return ref
+	}
+	return extractSessionRef(reply)
 }
 
 func (t *Telegram) Name() string   { return "telegram" }
@@ -325,10 +371,22 @@ func (t *Telegram) handle(ctx context.Context, b *Bridge, u TgUpdate) {
 			return
 		}
 		if f := u.Message.media(); f != nil {
+			if ref := t.sessionRefForReply(u.Message.ReplyTo); ref != "" {
+				cap := strings.TrimSpace(u.Message.Caption)
+				if cap != "" && !strings.HasPrefix(cap, "/") {
+					u.Message.Caption = "/reply " + ref + " " + cap
+				}
+			}
 			t.receive(b, u.Message, f)
 			return
 		}
-		b.HandleText(ctx, t, u.Message.Text)
+		text := strings.TrimSpace(u.Message.Text)
+		if text != "" && !strings.HasPrefix(text, "/") {
+			if ref := t.sessionRefForReply(u.Message.ReplyTo); ref != "" {
+				text = "/reply " + ref + " " + text
+			}
+		}
+		b.HandleText(ctx, t, text)
 	case u.Callback != nil:
 		cb := u.Callback
 		if cb.Message == nil || cb.Message.Chat.ID != t.chatID {
@@ -381,6 +439,29 @@ func (t *Telegram) SendFile(ctx context.Context, f OutFile) error {
 	return t.withRetry(ctx, func() error { return t.client.Upload(ctx, "sendDocument", fields, "document", f.Name, f.Path) })
 }
 
+var resumeRefRe = regexp.MustCompile(`agyh resume ([a-zA-Z0-9_-]+)`)
+
+func extractSessionRefText(s string) string {
+	if m := resumeRefRe.FindStringSubmatch(s); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+// extractSessionRef pulls a session id from a Telegram message that ended
+// with `agyh resume <id>` (Stop notifications, /show, or a previous /reply).
+func extractSessionRef(msg *tgMessage) string {
+	if msg == nil {
+		return ""
+	}
+	for _, s := range []string{msg.Text, msg.Caption} {
+		if ref := extractSessionRefText(s); ref != "" {
+			return ref
+		}
+	}
+	return ""
+}
+
 // Callback data: "ap:<id>:<allow|deny|auto>".
 func parseCallback(data string) (id, action string, ok bool) {
 	parts := strings.Split(data, ":")
@@ -398,15 +479,20 @@ func parseCallback(data string) (id, action string, ok bool) {
 // its own. If Telegram still refuses the markup, the part goes as plain text
 // rather than not at all.
 func (t *Telegram) Send(ctx context.Context, text string) error {
+	sessionRef := extractSessionRefText(text)
 	for _, part := range chatfmt.SplitHTML(text, 3900) {
+		var sent tgMessage
 		payload := map[string]any{"chat_id": t.chatID, "text": part, "parse_mode": "HTML", "disable_web_page_preview": true}
-		err := t.withRetry(ctx, func() error { return t.client.Call(ctx, "sendMessage", payload, nil) })
+		err := t.withRetry(ctx, func() error { return t.client.Call(ctx, "sendMessage", payload, &sent) })
 		if err != nil && strings.Contains(err.Error(), "can't parse entities") {
 			payload = map[string]any{"chat_id": t.chatID, "text": chatfmt.PlainFromHTML(part), "disable_web_page_preview": true}
-			err = t.withRetry(ctx, func() error { return t.client.Call(ctx, "sendMessage", payload, nil) })
+			err = t.withRetry(ctx, func() error { return t.client.Call(ctx, "sendMessage", payload, &sent) })
 		}
 		if err != nil {
 			return err
+		}
+		if sessionRef != "" {
+			t.rememberSession(sent.MessageID, sessionRef)
 		}
 	}
 	return nil
@@ -457,6 +543,9 @@ func (t *Telegram) PromptApproval(ctx context.Context, a *Approval) error {
 	}, &msg)
 	if err == nil {
 		a.SetHandle(t.Name(), msg.MessageID)
+		if a.Req.SessionID != "" {
+			t.rememberSession(msg.MessageID, model.Session{ID: a.Req.SessionID}.ShortID())
+		}
 	}
 	return err
 }

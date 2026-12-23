@@ -361,10 +361,17 @@ type renderer interface {
 
 func render(md string, r renderer) string {
 	var sb strings.Builder
-	for i, b := range parse(md) {
+	blocks := parse(md)
+	for i, b := range blocks {
 		if i > 0 {
+			prev := blocks[i-1]
 			sb.WriteString("\n")
-			if b.gap || b.kind == code || b.kind == table || b.kind == heading {
+			needBlank := b.gap ||
+				b.kind == code || b.kind == table || b.kind == heading || b.kind == quote || b.kind == rule ||
+				prev.kind == code || prev.kind == table || prev.kind == heading || prev.kind == quote || prev.kind == rule ||
+				(b.kind == item && prev.kind != item) ||
+				(b.kind != item && prev.kind == item)
+			if needBlank {
 				sb.WriteString("\n")
 			}
 		}
