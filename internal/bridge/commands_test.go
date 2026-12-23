@@ -158,6 +158,155 @@ func TestNewWithEveryAgentAndProjectColors(t *testing.T) {
 	}
 }
 
+func TestReplySessionAndTelegramSwipeReply(t *testing.T) {
+	b, st, _, _ := newBridge(t, 5)
+	ch := newFake("telegram")
+	b.AddChannel(ch)
+	m := waMarkup{}
+	ctx := context.Background()
+
+	ws := t.TempDir()
+	claudeSess := model.Session{ID: "claudef0011223344", Agent: "claude", Workspace: ws, Title: "Fix login", UpdatedAt: time.Now()}
+	agySess := model.Session{ID: "agyf0055667788", Agent: "agy", Workspace: ws, Title: "Hyprland setup", UpdatedAt: time.Now()}
+	if err := st.Upsert(ctx, claudeSess, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Upsert(ctx, agySess, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	r := &fakeRunner{done: make(chan struct{})}
+	b.runner = r
+	out := b.Execute(ctx, m, "telegram", "/reply claudef0 run the tests")
+	if !strings.Contains(out, "Enviado para") {
+		t.Fatalf("/reply claude: %s", out)
+	}
+	<-r.done
+	r.mu.Lock()
+	gotArgv := strings.Join(r.argv, "|")
+	gotDir := r.dir
+	r.mu.Unlock()
+	if gotArgv != "claude|--resume|claudef0011223344|--dangerously-skip-permissions|-p|run the tests" || gotDir != ws {
+		t.Fatalf("claude follow-up: argv=%q dir=%q", gotArgv, gotDir)
+	}
+	waitFor(t, func() bool { return strings.Contains(ch.last(), "agyh resume claudef0") })
+
+	// Swipe-reply on an agy notification extracts the session id (including via message_id map).
+	r2 := &fakeRunner{done: make(chan struct{})}
+	b.runner = r2
+	tg := NewTelegram(nil, 1)
+	tg.rememberSession(42, "agyf0055")
+	ref := tg.sessionRefForReply(&tgMessage{MessageID: 42, Text: "part 1 without resume footer"})
+	if ref != "agyf0055" {
+		t.Fatalf("sessionRefForReply = %q, want agyf0055", ref)
+	}
+	out = b.Execute(ctx, m, "telegram", "/reply "+ref+" agora faz o build")
+	if !strings.Contains(out, "Enviado para") {
+		t.Fatalf("/reply agy: %s", out)
+	}
+	<-r2.done
+	r2.mu.Lock()
+	gotArgv = strings.Join(r2.argv, "|")
+	r2.mu.Unlock()
+	if gotArgv != "agy|--conversation|agyf0055667788|--dangerously-skip-permissions|-p|agora faz o build" {
+		t.Fatalf("agy follow-up: argv=%q", gotArgv)
+	}
+
+	if out := b.Execute(ctx, m, "telegram", "/reply"); !strings.Contains(out, "Usage") {
+		t.Fatalf("missing args should return usage: %s", out)
+	}
+}
+
+func TestReplyQueuesWhenPCBusyAndWarnsWhenIdle(t *testing.T) {
+	b, st, _, _ := newBridge(t, 5)
+	ch := newFake("telegram")
+	b.AddChannel(ch)
+	m := waMarkup{}
+	ctx := context.Background()
+
+	ws := t.TempDir()
+	sess := model.Session{ID: "claudebusy112233", Agent: "claude", Workspace: ws, Title: "Avalon ep1", UpdatedAt: time.Now()}
+	if err := st.Upsert(ctx, sess, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	called := false
+	b.runner = runnerFunc(func(ctx context.Context, dir string, argv []string) (string, error) {
+		called = true
+		return "ok", nil
+	})
+
+	// 1. Busy session on PC: must queue instead of spawning a second claude process.
+	b.liveSession = func(agent, sessionID string) (LiveSession, bool) {
+		return LiveSession{PID: 3408, SessionID: sessionID, Status: "shell", Entrypoint: "cli"}, true
+	}
+	out := b.Execute(ctx, m, "telegram", "/reply claudebu Voz 1 ok")
+	if !strings.Contains(out, "trabalhando no PC") || !strings.Contains(out, "3408") {
+		t.Fatalf("busy reply = %s", out)
+	}
+	if called {
+		t.Fatal("runner must not be called when PC session is busy")
+	}
+	queued, ok := b.PopFollowup("claude", sess.ID)
+	if !ok || queued != "Voz 1 ok" {
+		t.Fatalf("queued followup = (%q, %v), want Voz 1 ok", queued, ok)
+	}
+
+	// 2. Open on PC but idle: runs in background and warns the user.
+	done := make(chan struct{})
+	b.runner = runnerFunc(func(ctx context.Context, dir string, argv []string) (string, error) {
+		defer close(done)
+		return "pronto", nil
+	})
+	b.liveSession = func(agent, sessionID string) (LiveSession, bool) {
+		return LiveSession{PID: 3408, SessionID: sessionID, Status: "idle", Entrypoint: "cli"}, true
+	}
+	out = b.Execute(ctx, m, "telegram", "/reply claudebu pode continuar")
+	if !strings.Contains(out, "ainda está aberta no PC (parada, PID 3408)") {
+		t.Fatalf("idle reply must warn: %s", out)
+	}
+	<-done
+	waitFor(t, func() bool { return strings.Contains(ch.last(), "pronto") })
+}
+
+func TestReplyWarnsBeforeTimeoutAndReportsDeadline(t *testing.T) {
+	b, st, _, _ := newBridge(t, 5)
+	ch := newFake("telegram")
+	b.AddChannel(ch)
+	m := waMarkup{}
+	ctx := context.Background()
+
+	ws := t.TempDir()
+	sess := model.Session{ID: "claudetimeout123", Agent: "claude", Workspace: ws, Title: "Long render", UpdatedAt: time.Now()}
+	if err := st.Upsert(ctx, sess, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	b.liveSession = func(string, string) (LiveSession, bool) { return LiveSession{}, false }
+	b.runTimeout = 90 * time.Millisecond
+	b.runWarnBefore = 50 * time.Millisecond
+	b.runner = runnerFunc(func(ctx context.Context, dir string, argv []string) (string, error) {
+		<-ctx.Done()
+		return "partial output", ctx.Err()
+	})
+
+	_ = b.Execute(ctx, m, "telegram", "/reply claudeti renderiza")
+	waitFor(t, func() bool { return strings.Contains(ch.last(), "encerrada após limite") })
+
+	ch.mu.Lock()
+	all := strings.Join(ch.sent, "\n---\n")
+	ch.mu.Unlock()
+	if !strings.Contains(all, "perto do limite") {
+		t.Fatalf("expected pre-timeout warning in sent messages:\n%s", all)
+	}
+}
+
+type runnerFunc func(ctx context.Context, dir string, argv []string) (string, error)
+
+func (f runnerFunc) Run(ctx context.Context, dir string, argv []string) (string, error) {
+	return f(ctx, dir, argv)
+}
+
 func TestSaveSteersAwayFromDuplicates(t *testing.T) {
 	b, st, _, _ := newBridge(t, 5)
 	ctx := context.Background()

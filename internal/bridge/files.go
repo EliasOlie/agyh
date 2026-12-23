@@ -286,6 +286,9 @@ func (b *Bridge) HandleFile(ctx context.Context, ch Channel, in Incoming) {
 	if cmd, rest, _ := strings.Cut(caption, " "); cmd == "/new" || cmd == "/novo" {
 		reply(fmt.Sprintf("📥 %s (%s)\n", m.Code(path), files.Size(n)) + b.newSession(ctx, m, strings.TrimSpace(rest)))
 		return
+	} else if cmd == "/reply" || cmd == "/responder" || cmd == "/r" || cmd == "/continuar" || cmd == "/continue" {
+		reply(fmt.Sprintf("📥 %s (%s)\n", m.Code(path), files.Size(n)) + b.replySession(ctx, m, strings.TrimSpace(rest)))
+		return
 	}
 	reply(fmt.Sprintf("📥 Saved / Salvo: %s (%s)\n\n"+
 		"Send %s in the next 15 min and the file goes along, or paste the path into any session.\n"+

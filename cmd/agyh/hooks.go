@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -46,7 +47,7 @@ func (a *app) hookCmd() *cobra.Command {
 				out.Write(hook.Output(agent, policy.Ask, "agyh config error: "+err.Error()))
 				return nil
 			}
-			if policyOnly {
+			if policyOnly && os.Getenv("AGYH_HEADLESS") != "1" {
 				// Only the local policy: block fatal commands (in any mode,
 				// auto included) and let read-only ones through. Anything else
 				// gets no output, so the agent's own permission flow (and the
@@ -106,7 +107,7 @@ own prompt as usual.`,
 			if err != nil {
 				return nil // never break the agent because of a notification
 			}
-			a.notifyStop(cmd.Context(), req)
+			a.notifyStop(cmd.Context(), req, cmd.OutOrStdout())
 			return nil
 		},
 	}
@@ -117,6 +118,9 @@ own prompt as usual.`,
 }
 
 func useTTY(agent, flag string) bool {
+	if os.Getenv("AGYH_HEADLESS") == "1" {
+		return false
+	}
 	switch flag {
 	case "on", "true", "yes":
 		return true
@@ -210,6 +214,10 @@ func openTTYPrompt(req hook.Request, id string) (*ttyPrompt, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !ttyForeground(int(f.Fd())) {
+		f.Close()
+		return nil, fmt.Errorf("not in foreground process group")
+	}
 	state, err := term.MakeRaw(int(f.Fd()))
 	if err != nil {
 		f.Close()
@@ -253,12 +261,27 @@ func (p *ttyPrompt) close() {
 	_ = p.f.Close()
 }
 
-// notifyStop sends "agent finished" with the last assistant message, and
-// refreshes that session in the index so chat commands see it immediately.
-func (a *app) notifyStop(ctx context.Context, req hook.Request) {
+// notifyStop delivers any queued phone follow-up to an active Claude PC
+// session (blocking Stop so the same process handles it), or otherwise sends
+// "agent finished" with the last assistant message and refreshes the index.
+func (a *app) notifyStop(ctx context.Context, req hook.Request, out io.Writer) {
 	cfg, err := config.Load()
 	if err != nil {
 		return
+	}
+	// If a phone follow-up was queued while this PC session was busy, hand it
+	// directly to the running session via Stop hook block output instead of
+	// notifying "finished".
+	if os.Getenv("AGYH_BRIDGE_RUN") != "1" && req.Agent == "claude" && req.SessionID != "" {
+		pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
+		queued, err := bridge.NewClient(cfg).PopFollowup(pctx, req.Agent, req.SessionID)
+		pcancel()
+		if err == nil && strings.TrimSpace(queued) != "" {
+			if out != nil {
+				_, _ = out.Write(hook.StopBlockOutput("Mensagem enviada pelo usuário pelo celular (agyh):\n\n" + queued))
+			}
+			return
+		}
 	}
 	src := source.ByName(req.Agent)
 	var sess model.Session
@@ -288,6 +311,12 @@ func (a *app) notifyStop(ctx context.Context, req hook.Request) {
 			break
 		}
 	}
+	// When the bridge itself launched this run (/new or /reply), it already
+	// broadcasts the formatted result, so skip the Stop notification to avoid
+	// duplicate messages on Telegram/WhatsApp.
+	if os.Getenv("AGYH_BRIDGE_RUN") == "1" {
+		return
+	}
 	nctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	_ = bridge.NewClient(cfg).Notify(nctx, stopMessage(req, sess, last), true)
@@ -298,18 +327,32 @@ func (a *app) notifyStop(ctx context.Context, req hook.Request) {
 // (one tap copies them on Telegram).
 func stopMessage(req hook.Request, sess model.Session, last string) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "✅ **%s** finished in `%s`", chatfmt.EscapeMD(req.Agent),
-		strings.ReplaceAll(hook.ShortenHome(firstNonEmpty(req.Workspace, sess.Workspace)), "`", "'"))
+	badge := agentIcon(req.Agent)
+	ws := strings.ReplaceAll(hook.ShortenHome(firstNonEmpty(req.Workspace, sess.Workspace)), "`", "'")
+	fmt.Fprintf(&sb, "✅ %s **%s** · `%s`", badge, chatfmt.EscapeMD(req.Agent), ws)
 	if sess.Title != "" {
-		sb.WriteString("\n_" + chatfmt.EscapeMD(model.Truncate(sess.Title, 120)) + "_")
+		sb.WriteString("\n_" + chatfmt.EscapeMD(model.Truncate(sess.Title, 100)) + "_")
 	}
 	if last = strings.TrimSpace(last); last != "" {
-		sb.WriteString("\n\n" + model.Truncate(last, 3000))
+		sb.WriteString("\n\n" + model.Truncate(last, 3200))
 	}
 	if id := firstNonEmpty(req.SessionID, sess.ID); id != "" {
-		sb.WriteString("\n\n`agyh resume " + model.Session{ID: id}.ShortID() + "`")
+		sb.WriteString("\n\n────────────────────\n↩️ Responda para continuar · `agyh resume " + model.Session{ID: id}.ShortID() + "`")
 	}
 	return sb.String()
+}
+
+func agentIcon(agent string) string {
+	switch agent {
+	case "claude":
+		return "🟣"
+	case "agy":
+		return "⚡"
+	case "codex":
+		return "🟢"
+	default:
+		return "🤖"
+	}
 }
 
 func firstNonEmpty(vals ...string) string {

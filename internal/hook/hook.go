@@ -184,3 +184,14 @@ func PermissionOutput(v policy.Verdict, reason string) []byte {
 		"hookEventName": "PermissionRequest", "decision": decision}})
 	return b
 }
+
+// StopBlockOutput asks Claude Code's Stop hook to keep the session running and
+// process reason as the next user instruction (used to deliver queued phone
+// replies to an already-open PC session).
+func StopBlockOutput(reason string) []byte {
+	b, _ := json.Marshal(map[string]string{
+		"decision": "block",
+		"reason":   reason,
+	})
+	return b
+}

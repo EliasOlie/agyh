@@ -76,6 +76,13 @@ type Bridge struct {
 	protected []string
 	attached  attachments
 
+	// Live session detection and follow-up queue for active PC sessions.
+	liveSession   func(agent, sessionID string) (LiveSession, bool)
+	runTimeout    time.Duration
+	runWarnBefore time.Duration
+	followMu      sync.Mutex
+	followups     map[string][]string
+
 	mu       sync.RWMutex
 	channels []Channel
 }
@@ -118,6 +125,10 @@ func New(o Options) *Bridge {
 	if b.homes == nil {
 		b.homes = agentkit.All
 	}
+	b.liveSession = findLiveSession
+	b.runTimeout = 3 * time.Hour
+	b.runWarnBefore = 10 * time.Minute
+	b.followups = make(map[string][]string)
 	return b
 }
 
@@ -199,6 +210,7 @@ func (b *Bridge) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/approvals/{id}/decision", b.handleExternalDecision)
 	mux.HandleFunc("POST /v1/notify", b.handleNotify)
 	mux.HandleFunc("POST /v1/files", b.handleFiles)
+	mux.HandleFunc("POST /v1/followups/pop", b.handlePopFollowup)
 	return b.auth(mux)
 }
 
@@ -316,6 +328,50 @@ func (b *Bridge) handleNotify(w http.ResponseWriter, r *http.Request) {
 		})
 	}()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// EnqueueFollowup stores a phone message to be delivered to a live PC session
+// on its next Stop hook instead of spawning a duplicate concurrent process.
+func (b *Bridge) EnqueueFollowup(agent, sessionID, prompt string) {
+	if agent == "" || sessionID == "" || strings.TrimSpace(prompt) == "" {
+		return
+	}
+	key := agent + ":" + sessionID
+	b.followMu.Lock()
+	if b.followups == nil {
+		b.followups = make(map[string][]string)
+	}
+	b.followups[key] = append(b.followups[key], prompt)
+	b.followMu.Unlock()
+}
+
+// PopFollowup drains all queued phone messages for a session.
+func (b *Bridge) PopFollowup(agent, sessionID string) (string, bool) {
+	if agent == "" || sessionID == "" {
+		return "", false
+	}
+	key := agent + ":" + sessionID
+	b.followMu.Lock()
+	msgs := b.followups[key]
+	delete(b.followups, key)
+	b.followMu.Unlock()
+	if len(msgs) == 0 {
+		return "", false
+	}
+	return strings.Join(msgs, "\n\n"), true
+}
+
+func (b *Bridge) handlePopFollowup(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Agent     string `json:"agent"`
+		SessionID string `json:"session_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	prompt, _ := b.PopFollowup(in.Agent, in.SessionID)
+	writeJSON(w, http.StatusOK, map[string]string{"prompt": prompt})
 }
 
 // Decide resolves an approval (first answer wins) and updates every channel.

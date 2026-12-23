@@ -48,6 +48,18 @@ func (c *Client) Notify(ctx context.Context, text string, markdown bool) error {
 	return c.do(ctx, http.MethodPost, "/v1/notify", map[string]any{"text": text, "markdown": markdown}, nil)
 }
 
+// PopFollowup returns any phone follow-up message queued for a live session.
+func (c *Client) PopFollowup(ctx context.Context, agent, sessionID string) (string, error) {
+	var out struct {
+		Prompt string `json:"prompt"`
+	}
+	err := c.do(ctx, http.MethodPost, "/v1/followups/pop", map[string]any{
+		"agent":      agent,
+		"session_id": sessionID,
+	}, &out)
+	return out.Prompt, err
+}
+
 func (c *Client) do(ctx context.Context, method, path string, in, out any) error {
 	var body bytes.Buffer
 	if in != nil {
