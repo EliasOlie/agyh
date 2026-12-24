@@ -22,6 +22,7 @@ import (
 	"github.com/EliasOlie/agyh/internal/agentkit"
 	"github.com/EliasOlie/agyh/internal/config"
 	"github.com/EliasOlie/agyh/internal/hook"
+	"github.com/EliasOlie/agyh/internal/limits"
 	"github.com/EliasOlie/agyh/internal/policy"
 	"github.com/EliasOlie/agyh/internal/store"
 	vaultsync "github.com/EliasOlie/agyh/internal/sync"
@@ -88,6 +89,12 @@ type Bridge struct {
 	runs          map[string]*activeRun
 	runSeq        atomic.Int64
 
+	// Plan limits of the installed agents (limits.go).
+	limitsRead func(context.Context) []limits.Report
+	limitsMu   sync.Mutex
+	limitsLast []limits.Report
+	limitsAt   time.Time
+
 	mu       sync.RWMutex
 	channels []Channel
 }
@@ -131,6 +138,7 @@ func New(o Options) *Bridge {
 		b.homes = agentkit.All
 	}
 	b.liveSession = findLiveSession
+	b.limitsRead = limits.Read
 	b.transcriber = newDefaultTranscriber(o.Config.Transcribe)
 	b.runTimeout = 3 * time.Hour
 	b.runWarnBefore = 10 * time.Minute
@@ -186,6 +194,16 @@ func (b *Bridge) Serve(ctx context.Context) error {
 	}
 	if len(b.cfg.Schedules) > 0 {
 		go b.runScheduler(ctx)
+	}
+	if b.cfg.Hub.URL != "" {
+		if link, err := newHubLink(b); err != nil {
+			b.log.Error("hub link is off", "err", err)
+		} else {
+			go link.run(ctx)
+		}
+	}
+	if b.cfg.Limits.Alerts || b.cfg.Hub.URL != "" {
+		go b.watchLimits(ctx)
 	}
 	b.log.Info("bridge listening", "addr", b.cfg.Bridge.Addr, "channels", len(b.Channels()))
 	select {
@@ -284,6 +302,11 @@ func (b *Bridge) AskHuman(ctx context.Context, id string, req hook.Request) (Dec
 	if req.SessionID != "" && b.approvals.IsAuto(req.Agent+":"+req.SessionID) {
 		return Decision{Verdict: policy.Allow, Reason: "autonomous mode", By: "auto"}, id
 	}
+	return b.ask(ctx, id, req, b.cfg.ApprovalTimeout())
+}
+
+// ask prompts every channel and waits for a person, up to timeout.
+func (b *Bridge) ask(ctx context.Context, id string, req hook.Request, timeout time.Duration) (Decision, string) {
 	channels := b.Channels()
 	if len(channels) == 0 {
 		return Decision{Verdict: policy.Ask, Reason: "no chat channel connected", By: "bridge"}, id
@@ -294,7 +317,7 @@ func (b *Bridge) AskHuman(ctx context.Context, id string, req hook.Request) (Dec
 			b.log.Warn("prompt approval failed", "channel", c.Name(), "err", err)
 		}
 	}
-	timer := time.NewTimer(b.cfg.ApprovalTimeout())
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case <-ap.Done():

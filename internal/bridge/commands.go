@@ -85,6 +85,8 @@ func init() {
 			args: "<id>", help: "export a session as Markdown / exportar sessão em .md", run: cmdExport},
 		{names: []string{"clean", "limpar"},
 			help: "delete recent bot files from chat (<48h) / apagar arquivos recentes do chat", run: cmdClean},
+		{names: []string{"limits", "limites"}, aliases: []string{"limit", "limite", "usage", "uso"},
+			help: "what is left of each agent's plan / limites dos agentes", run: cmdLimits},
 		{names: []string{"machines", "maquinas"}, aliases: []string{"máquinas", "machine"},
 			help: "this machine and vault snapshots / máquinas conhecidas", run: cmdMachines},
 		{names: []string{"help", "ajuda"},

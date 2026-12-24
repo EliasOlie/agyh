@@ -246,6 +246,7 @@ Add your own patterns in the config: `"policy": {"safe": ["^make\\s+test(\\s|$)"
 | `/digest [days]` · `/resumo` | Daily or weekly activity summary by project / Resumo de sessões |
 | `/export <id>` · `/exportar` | Export a session as Markdown and send to phone (auto-deletes in 6h) / Exportar sessão em `.md` |
 | `/clean` · `/limpar` | Delete recent bot files from chat (<48h) / Apagar arquivos recentes enviados pelo bot |
+| `/limits` · `/limites` | What is left of each agent's plan and when it resets / Limites dos agentes |
 | `/machines` · `/maquinas` | Show this machine and Cloud Vault snapshots / Máquinas conhecidas |
 | *(a voice note / audio)* | Auto-transcribed via `transcribe` config (Groq/OpenAI/Gemini/command) and routed to `/new` or `/reply` |
 | `/start` · `/ajuda` · `/help` | Interactive onboarding & command guide |
@@ -258,6 +259,7 @@ Add your own patterns in the config: `"policy": {"safe": ["^make\\s+test(\\s|$)"
 - **No duplicate PC sessions:** before running `/reply`, the bridge checks whether that session is already active on your machine (`~/.claude/sessions/<pid>.json` for Claude Code; active process/transcript checks for `agy` and `codex`). When a Claude Code session is busy on your PC, the message is queued and handed straight to that running process on its next `Stop` hook instead of spawning a second copy.
 - **Long-running jobs:** `/new` and `/reply` run with a **3-hour** timeout, send progress heartbeats every **30 minutes** (with inline `📟 Tail` / `🛑 Cancel` buttons on Telegram), warn **10 minutes** before timeout, and can be inspected with `/tail [id]` or stopped anytime with `/cancel [id]`.
 - **Quiet hours & voice notes:** set `"bridge": {"quiet_hours": "23:00-07:00"}` to deliver non-critical notifications (`Stop` and heartbeats) silently on Telegram overnight, and `"transcribe": {"provider": "groq"|"openai"|"gemini"|"command"}` to auto-transcribe voice notes into `/new` or swipe-reply `/reply`.
+- **Plan limits:** `/limits` (or `agyh limits [--json]`) asks each agent's own CLI (`claude -p /usage`, `agy usage`) how much of its plan is left; no model call is made and agyh never reads their credentials. With `"limits": {"alerts": true, "warn_percent": 80}` the bridge checks every 15 minutes and tells you when a window is running out (80% and 95% used) and when it renews. An output agyh does not recognize shows as unreadable, never as a number.
 - **CLI digest & export:** run `agyh digest [--days 7] [--send]` for a project summary and `agyh export <id> [-o out.md] [--send]` to export any session to clean Markdown.
 
 ### Files, both ways
@@ -347,6 +349,15 @@ agyh resume <id>                               # reopens a Claude Code / Codex s
 
 `agyh kit apply` never replaces a file: one that differs from the vault's is kept and reported, with the path of the vault's copy to compare. A project skill waits until its workspace exists (clone the repository, run it again). Paths follow a new home directory, so a different user name on the new machine is fine. `--dry-run` shows the plan. To sync conversations only, set `"kit": false` under `"sync"`.
 
+### Hub (optional)
+
+`"hub": {"url": "https://hub.example.com", "token": "..."}` links the bridge to a server **you** run, so a remote assistant can see what your agents are doing and ask for your approval. It is off by default, and the bridge only calls out: the hub can't reach it, start a task or run a command.
+
+- **Sent:** machine name, agent and project (or folder) name of running and recent sessions, number of pending approvals, plan limits. Never titles, messages, commands or full paths.
+- **Received:** approval requests. The whole text is shown on your phone; only your tap approves it. No answer, no chat channel or a text too long for one message is a denial, and autonomous mode never applies.
+
+The protocol is two calls with a bearer token: `POST /agyh/poll` (long poll, returns `{"approvals": [{"id", "from", "title", "text", "expires_in"}]}`) and `POST /agyh/approvals/<id>` with `{"verdict": "approved"|"denied"}`. `https` is required except on loopback.
+
 ## Security model
 
 agyh can approve shell commands, so it is built to fail closed:
@@ -377,6 +388,8 @@ agyh can approve shell commands, so it is built to fail closed:
   "auto_propagate": false,
   "catalogs": ["github:owner/marketplace-repo"],
   "policy": { "safe": [], "fatal": [] },
+  "limits": { "alerts": false, "warn_percent": 80 },
+  "hub": { "url": "", "token": "" },
   "files": { "max_mb": 50, "allow": ["/home/you/Documents/exports"] },
   "sync": {
     "enabled": true,

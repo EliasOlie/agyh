@@ -50,6 +50,29 @@ type Schedule struct {
 	Disabled  bool   `json:"disabled,omitempty"`
 }
 
+// Limits watches how much of each agent's plan is used.
+type Limits struct {
+	// Alerts tells the phone when a window is running out and when it renews.
+	Alerts bool `json:"alerts,omitempty"`
+	// WarnPercent is the used share that triggers the first alert (default 80).
+	WarnPercent int `json:"warn_percent,omitempty"`
+}
+
+// Warn is WarnPercent with its default.
+func (l Limits) Warn() int {
+	if l.WarnPercent <= 0 || l.WarnPercent > 100 {
+		return 80
+	}
+	return l.WarnPercent
+}
+
+// Hub is an optional server the bridge calls (never the other way round) to
+// share status and limits and to receive approval requests.
+type Hub struct {
+	URL   string `json:"url,omitempty"`
+	Token string `json:"token,omitempty"`
+}
+
 type Policy struct {
 	Safe  []string `json:"safe,omitempty"`
 	Fatal []string `json:"fatal,omitempty"`
@@ -156,6 +179,8 @@ type Config struct {
 	Sync       Sync       `json:"sync"`
 	Files      Files      `json:"files,omitzero"`
 	Transcribe Transcribe `json:"transcribe,omitzero"`
+	Limits     Limits     `json:"limits,omitzero"`
+	Hub        Hub        `json:"hub,omitzero"`
 	Schedules  []Schedule `json:"schedules,omitempty"`
 	// ApprovalTimeoutSec is how long a hook waits for a remote decision.
 	ApprovalTimeoutSec int `json:"approval_timeout_sec"`

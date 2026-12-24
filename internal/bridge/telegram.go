@@ -787,6 +787,11 @@ func (t *Telegram) withRetry(ctx context.Context, call func() error) error {
 // approvalText shows a shell command as a code block (copyable on
 // Telegram); other tools as inline code.
 func approvalText(m Markup, a *Approval) string {
+	if a.Req.Tool == hubTool {
+		// Shown whole: you approve exactly this text.
+		return fmt.Sprintf("🤝 %s pede sua aprovação / asks for your approval\n\n%s\n\nid %s",
+			m.Bold(a.Req.Agent), m.Escape(a.Req.Summary), m.Code(a.ID))
+	}
 	what := m.Code(model.Truncate(a.Req.Describe(), 900))
 	if a.Req.IsShell() {
 		what = m.Pre(model.Truncate(a.Req.Command, 900), "bash")
@@ -797,12 +802,16 @@ func approvalText(m Markup, a *Approval) string {
 }
 
 func (t *Telegram) PromptApproval(ctx context.Context, a *Approval) error {
-	kb := map[string]any{"inline_keyboard": [][]map[string]string{{
+	rows := [][]map[string]string{{
 		{"text": "✅ Permitir · Allow", "callback_data": "ap:" + a.ID + ":allow"},
 		{"text": "❌ Negar · Deny", "callback_data": "ap:" + a.ID + ":deny"},
-	}, {
-		{"text": "⚡ Permitir sessão · Whole session", "callback_data": "ap:" + a.ID + ":auto"},
-	}}}
+	}}
+	if a.Req.Tool != hubTool {
+		rows = append(rows, []map[string]string{
+			{"text": "⚡ Permitir sessão · Whole session", "callback_data": "ap:" + a.ID + ":auto"},
+		})
+	}
+	kb := map[string]any{"inline_keyboard": rows}
 	var msg tgMessage
 	err := t.client.Call(ctx, "sendMessage", map[string]any{
 		"chat_id": t.chatID, "text": approvalText(t.Markup(), a), "parse_mode": "HTML", "reply_markup": kb,
