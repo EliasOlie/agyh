@@ -1,0 +1,250 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/EliasOlie/agyh/internal/model"
+	"github.com/EliasOlie/agyh/internal/policy"
+)
+
+const (
+	hubMaxRunning = 2 // tasks from the hub at the same time
+	hubMaxAuto    = 12 * time.Hour
+	hubMaxResult  = 20000 // runes of the final answer sent back
+)
+
+// hubTaskRules goes in front of every prompt that comes from the hub.
+const hubTaskRules = `This task was sent by a remote assistant (%s) on the owner's behalf.
+Rules: if you change code in a git repository, work on a new branch and leave other people's uncommitted changes alone.
+Do not push, deploy, publish, or change production systems or data: the owner does that after reviewing.
+Finish with a short summary of what you did, what you tested and what is left, in the language of the task.
+
+Task:
+`
+
+// hubTaskEnv marks the run (the hook then blocks fatal commands and does not
+// ask about each of the others: you approved the task) and makes every git push of the task fail, whatever the agent (git
+// rewrites the push URL to a transport that does not exist). It stops a
+// mistake, not a determined program: the real gate is your approval.
+var hubTaskEnv = func() []string {
+	prefixes := []string{"git@", "ssh://", "https://", "http://", "git://", "file://", "/"}
+	env := []string{"AGYH_HUB_TASK=1", fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(prefixes))}
+	for i, p := range prefixes {
+		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=url.agyh-push-blocked://.pushInsteadOf", i),
+			fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, p))
+	}
+	return env
+}()
+
+// hubTask remembers how to continue a task that ended.
+type hubTask struct {
+	agent, dir, session string
+	running             bool
+}
+
+// runTask checks a proposed task, asks you, runs it and reports the answer.
+func (h *hubLink) runTask(ctx context.Context, a hubApproval, expiry time.Duration) {
+	b := h.b
+	actx, cancel := context.WithTimeout(ctx, expiry)
+	defer cancel()
+	fail := func(reason string) {
+		h.report(actx, "/agyh/tasks/"+a.ID, map[string]any{"ok": false, "result": reason})
+	}
+	t, argv, err := b.prepareHubTask(a)
+	if err != nil {
+		fail("not started: " + err.Error())
+		return
+	}
+	auto := b.isHubAuto(a.From)
+	if !auto {
+		ask := a
+		verb := "Tarefa para / Task for "
+		if a.Continue != "" {
+			verb = "Continuar tarefa / Continue task · "
+		}
+		ask.Title = fmt.Sprintf("🛠️ %s%s em / in %s", verb, t.agent, shortWS(t.dir))
+		if d := b.askHub(actx, ask, expiry); d.Verdict != policy.Allow {
+			h.report(actx, "/agyh/approvals/"+a.ID, map[string]string{"verdict": "denied"})
+			return
+		}
+	}
+	if !b.startHubTask(a.ID, t) {
+		fail("not started: too many tasks from the hub are running")
+		return
+	}
+	h.report(actx, "/agyh/approvals/"+a.ID, map[string]string{"verdict": "approved"})
+
+	runID := b.nextRunID("h")
+	b.Broadcast(ctx, func(m Markup) string {
+		how := ""
+		if auto {
+			how = " (auto)\n\n" + m.Escape(model.Truncate(a.Text, 1500))
+		}
+		return fmt.Sprintf("🚀 %s → %s %s (%s) em %s%s", m.Bold(a.From), agentEmoji(t.agent), m.Bold(t.agent), m.Code(runID), m.Escape(shortWS(t.dir)), how)
+	})
+	b.launchTrackedRun(activeRun{ID: runID, Kind: "hub", Agent: t.agent, SessionID: t.session, Dir: t.dir,
+		Title: model.Truncate(a.Text, 100), StartedAt: time.Now(), env: hubTaskEnv}, argv, true,
+		func(out string, err error, runCtx context.Context, took, timeout time.Duration) {
+			text, session, failed := parseAgentJSON(out)
+			if err == nil && failed {
+				err = errors.New("the agent reported an error")
+			}
+			if err == nil && text == "" {
+				err = errors.New("the agent ended without an answer")
+			}
+			b.endHubTask(a.ID, session)
+			b.broadcastRun(t.agent, t.dir, text, err, runCtx, took, timeout)
+			result := text
+			if err != nil {
+				result = strings.TrimSpace(err.Error() + "\n\n" + text)
+			}
+			if r := []rune(result); len(r) > hubMaxResult {
+				result = string(r[:hubMaxResult]) + "…"
+			}
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+			defer cancel()
+			h.report(rctx, "/agyh/tasks/"+a.ID, map[string]any{"ok": err == nil, "result": result})
+		})
+}
+
+// prepareHubTask only accepts configured agents and workspaces.
+func (b *Bridge) prepareHubTask(a hubApproval) (*hubTask, []string, error) {
+	if strings.TrimSpace(a.Text) == "" {
+		return nil, nil, errors.New("empty prompt")
+	}
+	prompt := fmt.Sprintf(hubTaskRules, a.From) + a.Text
+	var t *hubTask
+	var argv []string
+	if a.Continue != "" {
+		b.hubMu.Lock()
+		prev := b.hubTasks[a.Continue]
+		if prev != nil {
+			t = &hubTask{agent: prev.agent, dir: prev.dir, session: prev.session}
+		}
+		running := prev != nil && prev.running
+		b.hubMu.Unlock()
+		switch {
+		case running:
+			return nil, nil, errors.New("that task is still running")
+		case t == nil || t.session == "":
+			return nil, nil, errors.New("that task can't be continued (unknown, or the bridge restarted): start a new one")
+		}
+		var err error
+		if argv, err = followupArgv(model.Session{Agent: t.agent, ID: t.session}, prompt, nil); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if !b.hasRunner(a.Agent) {
+			return nil, nil, fmt.Errorf("unknown agent %q", a.Agent)
+		}
+		dir, err := b.workspace(a.Workspace)
+		if err != nil {
+			return nil, nil, fmt.Errorf("unknown workspace %q", a.Workspace)
+		}
+		t = &hubTask{agent: a.Agent, dir: dir}
+		argv = expandRunner(b.cfg.Runners[a.Agent], prompt)
+	}
+	switch t.agent { // the JSON answer carries the session id, needed to continue
+	case "claude":
+		argv = append(argv, "--output-format", "json")
+	case "agy": // a shared server would not get hubTaskEnv
+		argv = append(argv, "--output-format", "json", "--no-server")
+	}
+	return t, argv, nil
+}
+
+func (b *Bridge) startHubTask(id string, t *hubTask) bool {
+	b.hubMu.Lock()
+	defer b.hubMu.Unlock()
+	running := 0
+	for _, o := range b.hubTasks {
+		if o.running {
+			running++
+		}
+	}
+	if running >= hubMaxRunning {
+		return false
+	}
+	t.running = true
+	b.hubTasks[id] = t
+	return true
+}
+
+func (b *Bridge) endHubTask(id, session string) {
+	b.hubMu.Lock()
+	defer b.hubMu.Unlock()
+	t := b.hubTasks[id]
+	t.running = false
+	if session != "" {
+		t.session = session
+	}
+}
+
+// parseAgentJSON reads the last JSON line of claude or agy; any other output
+// is returned as it is.
+func parseAgentJSON(out string) (text, session string, failed bool) {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		var r struct {
+			Result         *string `json:"result"`
+			SessionID      string  `json:"session_id"`
+			IsError        bool    `json:"is_error"`
+			Response       *string `json:"response"`
+			ConversationID string  `json:"conversation_id"`
+			Status         string  `json:"status"`
+		}
+		if json.Unmarshal([]byte(lines[i]), &r) != nil {
+			continue
+		}
+		if r.SessionID != "" {
+			if r.Result != nil {
+				text = *r.Result
+			}
+			return strings.TrimSpace(text), r.SessionID, r.IsError
+		}
+		if r.ConversationID != "" {
+			if r.Response != nil {
+				text = *r.Response
+			}
+			return strings.TrimSpace(text), r.ConversationID, r.Status != "SUCCESS"
+		}
+	}
+	return strings.TrimSpace(out), "", false
+}
+
+func (b *Bridge) isHubAuto(from string) bool {
+	b.hubMu.Lock()
+	defer b.hubMu.Unlock()
+	return time.Now().Before(b.hubAuto[strings.ToLower(from)])
+}
+
+// setHubAuto handles "/auto <assistant> <duration>" and "/auto off <assistant>"
+// (only from the chat). ok is false when the text is something else.
+func (b *Bridge) setHubAuto(m Markup, f []string) (reply string, ok bool) {
+	if b.cfg.Hub.URL == "" || len(f) != 2 {
+		return "", false
+	}
+	b.hubMu.Lock()
+	defer b.hubMu.Unlock()
+	if f[0] == "off" {
+		name := strings.ToLower(f[1])
+		if _, on := b.hubAuto[name]; !on {
+			return "", false
+		}
+		delete(b.hubAuto, name)
+		return "🔒 " + m.Bold(name) + " volta a pedir aprovação / asks again.", true
+	}
+	d, err := time.ParseDuration(f[1])
+	if err != nil || d <= 0 {
+		return "", false
+	}
+	d = min(d, hubMaxAuto)
+	b.hubAuto[strings.ToLower(f[0])] = time.Now().Add(d)
+	return fmt.Sprintf("⚡ %s pode iniciar tarefas sem pedir até %s. Push continua bloqueado; textos ainda pedem aprovação.\nPara desligar / turn off: %s",
+		m.Bold(f[0]), time.Now().Add(d).Format("02/01 15:04"), m.Code("/auto off "+f[0])), true
+}

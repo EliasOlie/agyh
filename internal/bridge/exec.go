@@ -49,6 +49,7 @@ type activeRun struct {
 	Dir       string
 	Title     string
 	StartedAt time.Time
+	env       []string // extra environment, see withRunEnv
 	cancel    context.CancelFunc
 	out       *tailBuffer
 }
@@ -251,28 +252,7 @@ func (b *Bridge) newSession(ctx context.Context, m Markup, rest string) string {
 		Title:     model.Truncate(prompt, 100),
 		StartedAt: time.Now(),
 	}, argv, false, func(out string, err error, runCtx context.Context, took, timeout time.Duration) {
-		b.Broadcast(context.Background(), func(m Markup) string {
-			status := "✅ " + agentEmoji(agent) + " " + m.Bold(agent)
-			if err != nil {
-				switch {
-				case errors.Is(runCtx.Err(), context.Canceled):
-					status = "🛑 " + agentEmoji(agent) + " " + m.Bold(agent) + " cancelada"
-				case errors.Is(runCtx.Err(), context.DeadlineExceeded):
-					status = fmt.Sprintf("⏱️ %s %s encerrada (%s)", agentEmoji(agent), m.Bold(agent), formatDurationShort(timeout))
-				default:
-					status = "❌ " + agentEmoji(agent) + " " + m.Bold(agent) + " falhou: " + m.Escape(err.Error())
-				}
-			}
-			header := fmt.Sprintf("%s · %s · %s", status, m.Code(shortFolder(dir)), took)
-			if tag := b.machineTag(); tag != "" {
-				header = tag + " · " + header
-			}
-			body, _ := renderCollapsibleBody(m, out, 800, 3400)
-			if body == "" {
-				return header
-			}
-			return header + "\n\n" + body
-		})
+		b.broadcastRun(agent, dir, out, err, runCtx, took, timeout)
 	})
 	with := ""
 	if len(attached) > 0 {
@@ -280,6 +260,32 @@ func (b *Bridge) newSession(ctx context.Context, m Markup, rest string) string {
 	}
 	return fmt.Sprintf("🚀 Started %s (%s) in %s%s. I'll send the result here.",
 		m.Bold(agent), m.Code(runID), m.Escape(shortWS(dir)), with)
+}
+
+// broadcastRun tells every channel how a new session ended.
+func (b *Bridge) broadcastRun(agent, dir, out string, err error, runCtx context.Context, took, timeout time.Duration) {
+	b.Broadcast(context.Background(), func(m Markup) string {
+		status := "✅ " + agentEmoji(agent) + " " + m.Bold(agent)
+		if err != nil {
+			switch {
+			case errors.Is(runCtx.Err(), context.Canceled):
+				status = "🛑 " + agentEmoji(agent) + " " + m.Bold(agent) + " cancelada"
+			case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+				status = fmt.Sprintf("⏱️ %s %s encerrada (%s)", agentEmoji(agent), m.Bold(agent), formatDurationShort(timeout))
+			default:
+				status = "❌ " + agentEmoji(agent) + " " + m.Bold(agent) + " falhou: " + m.Escape(err.Error())
+			}
+		}
+		header := fmt.Sprintf("%s · %s · %s", status, m.Code(shortFolder(dir)), took)
+		if tag := b.machineTag(); tag != "" {
+			header = tag + " · " + header
+		}
+		body, _ := renderCollapsibleBody(m, out, 800, 3400)
+		if body == "" {
+			return header
+		}
+		return header + "\n\n" + body
+	})
 }
 
 // replySession parses "/reply <id> <prompt>" (or a Telegram swipe-reply on a
@@ -396,7 +402,7 @@ func (b *Bridge) launchTrackedRun(
 	onFinish func(out string, err error, runCtx context.Context, took, timeout time.Duration),
 ) {
 	timeout, warnBefore, heartbeat := b.runLimits()
-	runCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	runCtx, cancel := context.WithTimeout(withRunEnv(context.Background(), meta.env), timeout)
 	run := &activeRun{
 		ID:        meta.ID,
 		Kind:      meta.Kind,

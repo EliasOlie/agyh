@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,12 +26,15 @@ import (
 
 // The hub link is an optional outbound connection to a server you run, so a
 // remote assistant can see which agents are working and how much of their
-// limits is left, and ask you to approve a text. The bridge calls the hub; the
-// hub can never reach the bridge, start a task or run a command. Conversations,
-// titles, prompts, commands and full paths are never sent.
+// limits is left, ask you to approve a text, and propose a task for a coding
+// agent (hubtask.go). The bridge calls the hub, never the other way round, and
+// nothing starts without your tap, unless you opened /auto for that assistant.
+// Conversations, titles, prompts, commands and full paths are never sent; the
+// only session text the hub gets is the final answer of tasks it proposed.
 //
 //	POST <url>/agyh/poll            hubPoll -> {"approvals": [hubApproval]} (long poll)
 //	POST <url>/agyh/approvals/<id>  {"verdict": "approved" | "denied"}
+//	POST <url>/agyh/tasks/<id>      {"ok": bool, "result": "..."} when a task ends
 const (
 	hubWait       = 25 * time.Second
 	hubStatusAge  = time.Minute
@@ -44,6 +50,11 @@ type hubApproval struct {
 	Title     string `json:"title"`
 	Text      string `json:"text"`
 	ExpiresIn int    `json:"expires_in"` // seconds
+	// Tasks only (Kind "task"): Text is the prompt.
+	Kind      string `json:"kind,omitempty"`
+	Agent     string `json:"agent,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
+	Continue  string `json:"continue,omitempty"` // id of an earlier task
 }
 
 type hubSession struct {
@@ -58,6 +69,8 @@ type hubStatus struct {
 	Recent           []hubSession    `json:"recent"` // last 24h, not running now
 	WaitingApprovals int             `json:"waiting_approvals"`
 	Limits           []limits.Report `json:"limits"`
+	Agents           []string        `json:"agents"`     // accepted in tasks
+	Workspaces       []string        `json:"workspaces"` // names accepted in tasks
 }
 
 type hubPoll struct {
@@ -162,7 +175,11 @@ func (h *hubLink) pollOnce(ctx context.Context) error {
 			return errors.New("too many approval requests from the hub")
 		}
 		if !seen {
-			go h.answer(ctx, a, expiry)
+			if a.Kind == "task" {
+				go h.runTask(ctx, a, expiry)
+			} else {
+				go h.answer(ctx, a, expiry)
+			}
 		}
 	}
 	return nil
@@ -191,15 +208,19 @@ func (h *hubLink) answer(ctx context.Context, a hubApproval, expiry time.Duratio
 	if d := h.b.askHub(actx, a, expiry); d.Verdict == policy.Allow {
 		verdict = "approved"
 	}
-	// Retry while the request is still valid at the hub (it expires there too).
+	h.report(actx, "/agyh/approvals/"+a.ID, map[string]string{"verdict": verdict})
+}
+
+// report posts an answer, retrying until ctx ends.
+func (h *hubLink) report(ctx context.Context, path string, in any) {
 	for {
-		err := h.post(actx, "/agyh/approvals/"+a.ID, map[string]string{"verdict": verdict}, nil)
-		if err == nil || actx.Err() != nil {
+		err := h.post(ctx, path, in, nil)
+		if err == nil || ctx.Err() != nil {
 			return
 		}
-		h.b.log.Warn("hub did not get the answer, retrying", "id", a.ID, "err", err)
+		h.b.log.Warn("hub did not get the answer, retrying", "path", path, "err", err)
 		select {
-		case <-actx.Done():
+		case <-ctx.Done():
 			return
 		case <-time.After(5 * time.Second):
 		}
@@ -244,7 +265,15 @@ func (h *hubLink) post(ctx context.Context, path string, in, out any) error {
 // hubStatus is everything the hub learns about this machine.
 func (b *Bridge) hubStatus(ctx context.Context) hubStatus {
 	st := hubStatus{Machine: b.cfg.MachineName(), Running: []hubSession{}, Recent: []hubSession{},
-		WaitingApprovals: len(b.approvals.Pending())}
+		WaitingApprovals: len(b.approvals.Pending()), Agents: []string{}, Workspaces: []string{}}
+	for _, agent := range slices.Sorted(maps.Keys(b.cfg.Runners)) {
+		if b.hasRunner(agent) {
+			st.Agents = append(st.Agents, agent)
+		}
+	}
+	for _, w := range b.cfg.Workspaces {
+		st.Workspaces = append(st.Workspaces, filepath.Base(w))
+	}
 	b.limitsMu.Lock()
 	st.Limits = b.limitsLast
 	b.limitsMu.Unlock()

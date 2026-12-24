@@ -22,6 +22,7 @@ type fakeHub struct {
 	offer    []hubApproval
 	polls    []string
 	verdicts map[string]string
+	results  map[string]string
 }
 
 func (f *fakeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -37,6 +38,12 @@ func (f *fakeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.verdicts[id] = in.Verdict
 		return
 	}
+	if id, ok := strings.CutPrefix(r.URL.Path, "/agyh/tasks/"); ok {
+		var in struct{ Result string }
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		f.results[id] = in.Result
+		return
+	}
 	var raw json.RawMessage
 	_ = json.NewDecoder(r.Body).Decode(&raw)
 	f.polls = append(f.polls, string(raw))
@@ -49,13 +56,19 @@ func (f *fakeHub) verdict(id string) string {
 	return f.verdicts[id]
 }
 
+func (f *fakeHub) result(id string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.results[id]
+}
+
 func newHub(t *testing.T) (*Bridge, *fakeChannel, *fakeHub, *hubLink) {
 	t.Helper()
 	b, _, _, cfg := newBridge(t, 1)
 	b.limitsRead = func(context.Context) []limits.Report { return nil }
 	ch := newFake("telegram")
 	b.AddChannel(ch)
-	f := &fakeHub{verdicts: map[string]string{}}
+	f := &fakeHub{verdicts: map[string]string{}, results: map[string]string{}}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
 	cfg.Hub = config.Hub{URL: srv.URL, Token: "hub-token"}

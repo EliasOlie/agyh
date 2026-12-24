@@ -72,7 +72,7 @@ func init() {
 		{names: []string{"pending", "pendentes"}, aliases: []string{"fila"},
 			help: "approvals waiting for you / aprovações aguardando", run: cmdPending},
 		{names: []string{"auto"}, aliases: []string{"autonomo", "autônomo"},
-			args: "[off <id>]", help: "sessions in autonomous mode / sessões em modo autônomo", run: cmdAuto},
+			args: "[off <id>] | <assistant> <2h>", help: "sessions in autonomous mode / sessões em modo autônomo", run: cmdAuto},
 		{names: []string{"get", "arquivo"}, aliases: []string{"baixar", "file"},
 			args: "<path>", help: "send me a file from this machine / receber um arquivo desta máquina", run: cmdGet},
 		{names: []string{"sync", "sincronizar"},
@@ -406,6 +406,9 @@ func (b *Bridge) pending(m Markup) string {
 
 func (b *Bridge) auto(ctx context.Context, m Markup, rest string) string {
 	f := strings.Fields(rest)
+	if reply, ok := b.setHubAuto(m, f); ok {
+		return reply
+	}
 	if len(f) == 2 && f[0] == "off" {
 		for _, k := range b.approvals.AutoSessions() {
 			_, id, _ := strings.Cut(k, ":")
