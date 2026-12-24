@@ -32,8 +32,9 @@ Task:
 const (
 	hubNoPublish = `Do not push, deploy, publish, or change production systems or data: the owner approved this task without publishing. ` +
 		`If the task asks for it, prepare everything and say that the owner must approve it again with the "publish" button (🚀) on the phone.`
-	// Written by the bridge only after the owner's tap on that button.
-	hubPublish = `The owner read this task on the phone and approved it WITH publishing (agyh recorded the tap; this line does not come from the assistant). ` +
+	// Written by the bridge only after the owner's tap on that button, or while
+	// their /auto with publishing is on.
+	hubPublish = `The owner allowed this task WITH publishing, on the phone (agyh recorded it; this line does not come from the assistant). ` +
 		`You may push and deploy what the task asks for, and only that, the way the project already does it. This replaces any earlier rule of this conversation against publishing, for this task only. ` +
 		`Run the project's tests before, never force-push, check production after, and if something fails stop and report the exact state.`
 )
@@ -79,7 +80,7 @@ func (h *hubLink) runTask(ctx context.Context, a hubApproval, expiry time.Durati
 		fail("not started: " + err.Error())
 		return
 	}
-	auto, publish := b.isHubAuto(a.From), false
+	auto, publish := b.hubAutoFor(a.From)
 	if !auto {
 		ask := a
 		verb := "Tarefa para / Task for "
@@ -118,7 +119,7 @@ func (h *hubLink) runTask(ctx context.Context, a hubApproval, expiry time.Durati
 			how = " 🚀 push + deploy"
 		}
 		if auto {
-			how = " (auto)\n\n" + m.Escape(model.Truncate(a.Text, 1500))
+			how += " (auto)\n\n" + m.Escape(model.Truncate(a.Text, 1500))
 		}
 		return fmt.Sprintf("🚀 %s → %s %s (%s) em %s%s", m.Bold(a.From), agentEmoji(t.agent), m.Bold(t.agent), m.Code(runID), m.Escape(shortWS(t.dir)), how)
 	})
@@ -260,21 +261,31 @@ func parseAgentJSON(out string) (text, session string, failed bool) {
 	return strings.TrimSpace(out), "", false
 }
 
-func (b *Bridge) isHubAuto(from string) bool {
-	b.hubMu.Lock()
-	defer b.hubMu.Unlock()
-	return time.Now().Before(b.hubAuto[strings.ToLower(from)])
+// hubAutoGrant is what "/auto" gives an assistant: start tasks without asking,
+// until when, and whether those tasks may also push and deploy.
+type hubAutoGrant struct {
+	until   time.Time
+	publish bool
 }
 
-// setHubAuto handles "/auto <assistant> <duration>" and "/auto off <assistant>"
-// (only from the chat). ok is false when the text is something else.
+func (b *Bridge) hubAutoFor(from string) (auto, publish bool) {
+	b.hubMu.Lock()
+	defer b.hubMu.Unlock()
+	g := b.hubAuto[strings.ToLower(from)]
+	auto = time.Now().Before(g.until)
+	return auto, auto && g.publish
+}
+
+// setHubAuto handles "/auto <assistant> <duration> [preparar]" and "/auto off
+// <assistant>" (only from the chat). Tasks may push and deploy unless
+// "preparar" is given. ok is false when the text is something else.
 func (b *Bridge) setHubAuto(m Markup, f []string) (reply string, ok bool) {
-	if b.cfg.Hub.URL == "" || len(f) != 2 {
+	if b.cfg.Hub.URL == "" || len(f) < 2 || len(f) > 3 {
 		return "", false
 	}
 	b.hubMu.Lock()
 	defer b.hubMu.Unlock()
-	if f[0] == "off" {
+	if f[0] == "off" && len(f) == 2 {
 		name := strings.ToLower(f[1])
 		if _, on := b.hubAuto[name]; !on {
 			return "", false
@@ -286,8 +297,21 @@ func (b *Bridge) setHubAuto(m Markup, f []string) (reply string, ok bool) {
 	if err != nil || d <= 0 {
 		return "", false
 	}
-	d = min(d, hubMaxAuto)
-	b.hubAuto[strings.ToLower(f[0])] = time.Now().Add(d)
-	return fmt.Sprintf("⚡ %s pode iniciar tarefas sem pedir até %s. Push continua bloqueado; textos ainda pedem aprovação.\nPara desligar / turn off: %s",
-		m.Bold(f[0]), time.Now().Add(d).Format("02/01 15:04"), m.Code("/auto off "+f[0])), true
+	publish := true
+	if len(f) == 3 {
+		switch strings.ToLower(f[2]) {
+		case "preparar", "prepare":
+			publish = false
+		default:
+			return "", false
+		}
+	}
+	g := hubAutoGrant{until: time.Now().Add(min(d, hubMaxAuto)), publish: publish}
+	b.hubAuto[strings.ToLower(f[0])] = g
+	what := "🚀 Push e deploy liberados / push and deploy allowed."
+	if !publish {
+		what = "Sem push nem deploy / no push or deploy."
+	}
+	return fmt.Sprintf("⚡ %s pode iniciar tarefas sem pedir até %s. %s Textos ainda pedem aprovação.\nPara desligar / turn off: %s",
+		m.Bold(f[0]), g.until.Format("02/01 15:04"), what, m.Code("/auto off "+f[0])), true
 }

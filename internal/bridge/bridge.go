@@ -91,7 +91,7 @@ type Bridge struct {
 
 	// Hub tasks (hubtask.go): who may start one without asking, and until when.
 	hubMu    sync.Mutex
-	hubAuto  map[string]time.Time
+	hubAuto  map[string]hubAutoGrant
 	hubTasks map[string]*hubTask
 
 	// Plan limits of the installed agents (limits.go).
@@ -144,7 +144,7 @@ func New(o Options) *Bridge {
 	}
 	b.liveSession = findLiveSession
 	b.limitsRead = limits.Read
-	b.hubAuto, b.hubTasks = map[string]time.Time{}, map[string]*hubTask{}
+	b.hubAuto, b.hubTasks = map[string]hubAutoGrant{}, map[string]*hubTask{}
 	b.transcriber = newDefaultTranscriber(o.Config.Transcribe)
 	b.runTimeout = 3 * time.Hour
 	b.runWarnBefore = 10 * time.Minute

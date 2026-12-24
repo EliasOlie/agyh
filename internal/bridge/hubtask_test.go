@@ -98,15 +98,15 @@ func TestHubAutoIsTimedAndOnlyForTasks(t *testing.T) {
 	if ap := <-ch.prompted; ap.ID != "bbbbbb" || len(ch.prompted) != 0 {
 		t.Fatalf("asked about %s", ap.ID)
 	}
-	if b.isHubAuto("someone-else") {
+	if on, _ := b.hubAutoFor("someone-else"); on {
 		t.Fatal("auto applies to another assistant")
 	}
 	b.Execute(t.Context(), waMarkup{}, "telegram", "/auto off mumu")
-	if b.isHubAuto("mumu") {
+	if on, _ := b.hubAutoFor("mumu"); on {
 		t.Fatal("still on after /auto off")
 	}
 	b.Execute(t.Context(), waMarkup{}, "telegram", "/auto mumu 900h")
-	if until := b.hubAuto["mumu"]; time.Until(until) > hubMaxAuto {
+	if until := b.hubAuto["mumu"].until; time.Until(until) > hubMaxAuto {
 		t.Fatalf("auto until %v", until)
 	}
 }
@@ -151,7 +151,7 @@ func TestHubTaskPublishOnlyWithItsOwnTap(t *testing.T) {
 		b.Decide(t.Context(), (<-ch.prompted).ID, Decision{Verdict: policy.Allow, By: "telegram", Publish: publish}, false)
 		waitFor(t, func() bool { return f.result("aaaaaa") != "" })
 		argv, env := strings.Join(r.argv, " "), strings.Join(r.env, " ")
-		if strings.Contains(argv, "agyh recorded the tap") != publish || strings.Contains(argv, "Do not push") == publish {
+		if strings.Contains(argv, "agyh recorded it") != publish || strings.Contains(argv, "Do not push") == publish {
 			t.Fatalf("publish=%v prompt = %s", publish, argv)
 		}
 		if strings.Contains(env, "agyh-push-blocked") == publish || !strings.Contains(env, HubTaskVar+"=aaaaaa") {
@@ -181,5 +181,36 @@ func TestPublishByTextNeedsTheIDOfAHubTask(t *testing.T) {
 	ap := b.approvals.Create("bbbbbb", hook.Request{Agent: "mumu", Tool: hubTool})
 	if d := b.Decide(t.Context(), ap.ID, Decision{Verdict: policy.Allow, Publish: true}, false); d.Publish {
 		t.Fatal("publish applied to a text approval")
+	}
+}
+
+func TestHubAutoPublishes(t *testing.T) {
+	for cmd, publish := range map[string]bool{"/auto Mumu 2h": true, "/auto mumu 2h preparar": false} {
+		b, ch, f, link, r := newTaskHub(t, `{"result":"ok","session_id":"s","is_error":false}`)
+		if got := b.Execute(t.Context(), waMarkup{}, "telegram", cmd); strings.Contains(got, "liberados") != publish {
+			t.Fatalf("%s = %q", cmd, got)
+		}
+		f.offer = []hubApproval{taskOffer("aaaaaa")}
+		if err := link.pollOnce(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, func() bool { return f.result("aaaaaa") != "" })
+		if blocked := strings.Contains(strings.Join(r.env, " "), "agyh-push-blocked"); blocked == publish || len(ch.prompted) != 0 {
+			t.Fatalf("%s: push blocked = %v, prompts = %d", cmd, blocked, len(ch.prompted))
+		}
+		if strings.Contains(strings.Join(r.argv, " "), "Do not push") == publish {
+			t.Fatalf("%s: prompt = %v", cmd, r.argv)
+		}
+	}
+
+	// A typo turns nothing on, and an expired grant gives nothing.
+	b, _, _, _, _ := newTaskHub(t, "")
+	b.Execute(t.Context(), waMarkup{}, "telegram", "/auto mumu 2h prepara")
+	if on, publish := b.hubAutoFor("mumu"); on || publish {
+		t.Fatal("on after a typo")
+	}
+	b.hubAuto["mumu"] = hubAutoGrant{until: time.Now().Add(-time.Second), publish: true}
+	if on, publish := b.hubAutoFor("mumu"); on || publish {
+		t.Fatal("on after it expired")
 	}
 }

@@ -72,7 +72,7 @@ func init() {
 		{names: []string{"pending", "pendentes"}, aliases: []string{"fila"},
 			help: "approvals waiting for you / aprovações aguardando", run: cmdPending},
 		{names: []string{"auto"}, aliases: []string{"autonomo", "autônomo"},
-			args: "[off <id>] | <assistant> <2h>", help: "sessions in autonomous mode / sessões em modo autônomo", run: cmdAuto},
+			args: "[off <id>] | <assistant> <2h> [preparar]", help: "sessions in autonomous mode / sessões em modo autônomo", run: cmdAuto},
 		{names: []string{"get", "arquivo"}, aliases: []string{"baixar", "file"},
 			args: "<path>", help: "send me a file from this machine / receber um arquivo desta máquina", run: cmdGet},
 		{names: []string{"sync", "sincronizar"},
