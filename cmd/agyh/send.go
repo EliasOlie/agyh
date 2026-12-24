@@ -42,7 +42,8 @@ Telegram takes files up to 50 MB, WhatsApp up to 100 MB (files.max_mb caps both)
 				agent = callingAgent()
 			}
 			results, err := bridge.NewClient(cfg).SendFiles(cmd.Context(), bridge.FileRequest{
-				Paths: args, Caption: caption, Cwd: cwd, Agent: agent, SessionID: session})
+				Paths: args, Caption: caption, Cwd: cwd, Agent: agent, SessionID: session,
+				HubTask: os.Getenv(bridge.HubTaskVar)})
 			if err != nil {
 				return err
 			}

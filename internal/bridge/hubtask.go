@@ -22,18 +22,23 @@ const (
 const hubTaskRules = `This task was sent by a remote assistant (%s) on the owner's behalf.
 Rules: if you change code in a git repository, work on a new branch and leave other people's uncommitted changes alone.
 Do not push, deploy, publish, or change production systems or data: the owner does that after reviewing.
+If the task asks for a file (PDF, image, spreadsheet...), deliver it with "agyh send <file>": it reaches both the owner's phone and that assistant.
 Finish with a short summary of what you did, what you tested and what is left, in the language of the task.
 
 Task:
 `
 
-// hubTaskEnv marks the run (the hook then blocks fatal commands and does not
-// ask about each of the others: you approved the task) and makes every git push of the task fail, whatever the agent (git
+// HubTaskVar holds the task id in the environment of a hub task. The hook then
+// blocks fatal commands and does not ask about each of the others (you approved
+// the task), and `agyh send` also hands the file to the hub.
+const HubTaskVar = "AGYH_HUB_TASK"
+
+// hubTaskEnv makes every git push of the task fail, whatever the agent (git
 // rewrites the push URL to a transport that does not exist). It stops a
 // mistake, not a determined program: the real gate is your approval.
 var hubTaskEnv = func() []string {
 	prefixes := []string{"git@", "ssh://", "https://", "http://", "git://", "file://", "/"}
-	env := []string{"AGYH_HUB_TASK=1", fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(prefixes))}
+	env := []string{fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(prefixes))}
 	for i, p := range prefixes {
 		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=url.agyh-push-blocked://.pushInsteadOf", i),
 			fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, p))
@@ -45,6 +50,9 @@ var hubTaskEnv = func() []string {
 type hubTask struct {
 	agent, dir, session string
 	running             bool
+	link                *hubLink
+	files               []hubFile // delivered to the hub, sent with the result
+	notes               []string  // files that did not get there
 }
 
 // runTask checks a proposed task, asks you, runs it and reports the answer.
@@ -73,6 +81,7 @@ func (h *hubLink) runTask(ctx context.Context, a hubApproval, expiry time.Durati
 			return
 		}
 	}
+	t.link = h
 	if !b.startHubTask(a.ID, t) {
 		fail("not started: too many tasks from the hub are running")
 		return
@@ -88,7 +97,7 @@ func (h *hubLink) runTask(ctx context.Context, a hubApproval, expiry time.Durati
 		return fmt.Sprintf("🚀 %s → %s %s (%s) em %s%s", m.Bold(a.From), agentEmoji(t.agent), m.Bold(t.agent), m.Code(runID), m.Escape(shortWS(t.dir)), how)
 	})
 	b.launchTrackedRun(activeRun{ID: runID, Kind: "hub", Agent: t.agent, SessionID: t.session, Dir: t.dir,
-		Title: model.Truncate(a.Text, 100), StartedAt: time.Now(), env: hubTaskEnv}, argv, true,
+		Title: model.Truncate(a.Text, 100), StartedAt: time.Now(), env: append([]string{HubTaskVar + "=" + a.ID}, hubTaskEnv...)}, argv, true,
 		func(out string, err error, runCtx context.Context, took, timeout time.Duration) {
 			text, session, failed := parseAgentJSON(out)
 			if err == nil && failed {
@@ -97,7 +106,7 @@ func (h *hubLink) runTask(ctx context.Context, a hubApproval, expiry time.Durati
 			if err == nil && text == "" {
 				err = errors.New("the agent ended without an answer")
 			}
-			b.endHubTask(a.ID, session)
+			files, notes := b.endHubTask(a.ID, session)
 			b.broadcastRun(t.agent, t.dir, text, err, runCtx, took, timeout)
 			result := text
 			if err != nil {
@@ -106,9 +115,12 @@ func (h *hubLink) runTask(ctx context.Context, a hubApproval, expiry time.Durati
 			if r := []rune(result); len(r) > hubMaxResult {
 				result = string(r[:hubMaxResult]) + "…"
 			}
+			if len(notes) > 0 {
+				result = strings.Join(notes, "\n") + "\n\n" + result
+			}
 			rctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
-			h.report(rctx, "/agyh/tasks/"+a.ID, map[string]any{"ok": err == nil, "result": result})
+			h.report(rctx, "/agyh/tasks/"+a.ID, map[string]any{"ok": err == nil, "result": result, "files": files})
 		})
 }
 
@@ -175,7 +187,7 @@ func (b *Bridge) startHubTask(id string, t *hubTask) bool {
 	return true
 }
 
-func (b *Bridge) endHubTask(id, session string) {
+func (b *Bridge) endHubTask(id, session string) ([]hubFile, []string) {
 	b.hubMu.Lock()
 	defer b.hubMu.Unlock()
 	t := b.hubTasks[id]
@@ -183,6 +195,7 @@ func (b *Bridge) endHubTask(id, session string) {
 	if session != "" {
 		t.session = session
 	}
+	return t.files, t.notes
 }
 
 // parseAgentJSON reads the last JSON line of claude or agy; any other output

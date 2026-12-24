@@ -99,6 +99,7 @@ type FileRequest struct {
 	Agent     string   `json:"agent,omitempty"`
 	SessionID string   `json:"session_id,omitempty"`
 	Ephemeral bool     `json:"ephemeral,omitempty"`
+	HubTask   string   `json:"hub_task,omitempty"` // the hub task that made the files
 }
 
 // FileResult is the outcome for one file.
@@ -165,6 +166,9 @@ func (b *Bridge) SendFiles(ctx context.Context, in FileRequest) []FileResult {
 		}
 		out := OutFile{Path: c.Path, Name: c.Name, Size: c.Size, Mime: mimeOf(c.Path), Caption: in.Caption, Ephemeral: in.Ephemeral}
 		results[i].Sent, results[i].Error = b.sendFile(ctx, nil, out)
+		if in.HubTask != "" {
+			b.shareWithHub(ctx, in.HubTask, out, &results[i])
+		}
 	}
 	return results
 }

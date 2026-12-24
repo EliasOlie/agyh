@@ -27,14 +27,16 @@ import (
 // The hub link is an optional outbound connection to a server you run, so a
 // remote assistant can see which agents are working and how much of their
 // limits is left, ask you to approve a text, and propose a task for a coding
-// agent (hubtask.go). The bridge calls the hub, never the other way round, and
+// agent (hubtask.go), whose files it also gets (hubfile.go). The bridge calls the hub, never the other way round, and
 // nothing starts without your tap, unless you opened /auto for that assistant.
 // Conversations, titles, prompts, commands and full paths are never sent; the
-// only session text the hub gets is the final answer of tasks it proposed.
+// only session text the hub gets is the final answer of tasks it proposed, and the
+// only files are the ones those tasks deliver with `agyh send`.
 //
 //	POST <url>/agyh/poll            hubPoll -> {"approvals": [hubApproval]} (long poll)
 //	POST <url>/agyh/approvals/<id>  {"verdict": "approved" | "denied"}
-//	POST <url>/agyh/tasks/<id>      {"ok": bool, "result": "..."} when a task ends
+//	POST <url>/agyh/tasks/<id>      {"ok": bool, "result": "...", "files": [hubFile]} when a task ends
+//	POST <url>/agyh/tasks/<id>/files {"name", "size"} -> {"file_id", "url"} (then PUT the file there)
 const (
 	hubWait       = 25 * time.Second
 	hubStatusAge  = time.Minute
