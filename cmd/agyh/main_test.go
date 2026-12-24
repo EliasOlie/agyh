@@ -651,7 +651,7 @@ func TestStopHookNotifiesAndRefreshesIndex(t *testing.T) {
 	if !fb.markdown[0] {
 		t.Fatal("the stop notification must be sent as Markdown")
 	}
-	for _, want := range []string{"✅ 🟣 **claude** · `/work/pix`", "_Pix webhook_", "idempotência", "`agyh resume aaaa1111`"} {
+	for _, want := range []string{"✅ 🟣 **claude** · `pix`", "_Pix webhook_", "idempotência", "`agyh resume aaaa1111`"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("notification is missing %q:\n%s", want, text)
 		}

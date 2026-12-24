@@ -86,6 +86,12 @@ type Files struct {
 	// Allow lists extra directories whose files agents may send without
 	// asking (workspaces and the temp dir always are).
 	Allow []string `json:"allow,omitempty"`
+	// ExportTTL auto-deletes temporary .md exports from the Telegram chat after
+	// this duration (default "6h"; "off" disables; capped at 47h by Telegram API).
+	ExportTTL string `json:"export_ttl,omitempty"`
+	// AutoDelete optionally auto-deletes regular files sent by agyh send / /get
+	// from the Telegram chat after this duration (e.g. "24h"; empty = manual only).
+	AutoDelete string `json:"auto_delete,omitempty"`
 }
 
 // MaxBytes is MaxMB in bytes.
@@ -94,6 +100,33 @@ func (f Files) MaxBytes() int64 {
 		return 50 << 20
 	}
 	return int64(f.MaxMB) << 20
+}
+
+// ExportTTLDuration returns the auto-delete duration for temporary .md exports (default 6h).
+func (f Files) ExportTTLDuration() time.Duration {
+	if f.ExportTTL == "off" || f.ExportTTL == "0" || f.ExportTTL == "none" {
+		return 0
+	}
+	if f.ExportTTL == "" {
+		return 6 * time.Hour
+	}
+	d, err := time.ParseDuration(f.ExportTTL)
+	if err != nil || d <= 0 {
+		return 6 * time.Hour
+	}
+	return min(d, 47*time.Hour)
+}
+
+// AutoDeleteDuration returns the optional auto-delete duration for regular files.
+func (f Files) AutoDeleteDuration() time.Duration {
+	if f.AutoDelete == "" || f.AutoDelete == "off" || f.AutoDelete == "0" {
+		return 0
+	}
+	d, err := time.ParseDuration(f.AutoDelete)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return min(d, 47*time.Hour)
 }
 
 // AutoSyncEnabled reports whether the bridge syncs on its own (default: yes).

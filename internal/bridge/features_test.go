@@ -177,3 +177,33 @@ func TestDigestMachinesAndExportMarkdown(t *testing.T) {
 		}
 	}
 }
+
+type fakeCleanerChannel struct {
+	*fakeChannel
+	deleted int
+	failed  int
+}
+
+func (f *fakeCleanerChannel) CleanFiles(context.Context) (int, int) {
+	return f.deleted, f.failed
+}
+
+func TestRenderNotificationCollapsibleAndCleanCommand(t *testing.T) {
+	long := "✅ 🟣 **claude** · `agyh`\n\nResumo rápido.\n\n" +
+		strings.Repeat("Detalhes técnicos longos de uma análise profunda.\n\n", 90) +
+		"↩️ `agyh resume abcd1234`"
+	html, trunc := renderNotificationMarkdown(tgMarkup{}, long)
+	if !trunc {
+		t.Fatal("expected long notification to be truncated")
+	}
+	if !strings.Contains(html, "<blockquote expandable>") || !strings.HasSuffix(html, "↩️ <code>agyh resume abcd1234</code>") {
+		t.Fatalf("footer must stay outside collapsible blockquote:\n%s", html)
+	}
+
+	b, _, _, _ := newBridge(t, 5)
+	b.AddChannel(&fakeCleanerChannel{fakeChannel: newFake("telegram"), deleted: 3})
+	out := b.Execute(context.Background(), waMarkup{}, "telegram", "/clean")
+	if !strings.Contains(out, "3 arquivo(s) apagado(s)") {
+		t.Fatalf("/clean = %s", out)
+	}
+}

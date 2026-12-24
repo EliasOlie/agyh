@@ -24,6 +24,7 @@ type OutFile struct {
 	Path, Name, Mime string
 	Size             int64
 	Caption          string // plain text; each channel escapes it
+	Ephemeral        bool   // temporary export (.md): uses ExportTTL auto-delete
 }
 
 // FileSender is a channel that can send files.
@@ -97,6 +98,7 @@ type FileRequest struct {
 	Cwd       string   `json:"cwd,omitempty"`
 	Agent     string   `json:"agent,omitempty"`
 	SessionID string   `json:"session_id,omitempty"`
+	Ephemeral bool     `json:"ephemeral,omitempty"`
 }
 
 // FileResult is the outcome for one file.
@@ -161,7 +163,7 @@ func (b *Bridge) SendFiles(ctx context.Context, in FileRequest) []FileResult {
 			results[i].Error = "not approved (" + reason + ")"
 			continue
 		}
-		out := OutFile{Path: c.Path, Name: c.Name, Size: c.Size, Mime: mimeOf(c.Path), Caption: in.Caption}
+		out := OutFile{Path: c.Path, Name: c.Name, Size: c.Size, Mime: mimeOf(c.Path), Caption: in.Caption, Ephemeral: in.Ephemeral}
 		results[i].Sent, results[i].Error = b.sendFile(ctx, nil, out)
 	}
 	return results

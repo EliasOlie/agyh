@@ -31,11 +31,12 @@ const (
 
 type block struct {
 	kind   kind
-	text   string // inline Markdown (code: raw text)
-	lang   string // code
-	indent int    // item nesting level
-	marker string // item: "•", "1.", "☐", "☑"
-	gap    bool   // preceded by a blank line
+	text   string     // inline Markdown (code: raw text)
+	lang   string     // code
+	rows   [][]string // table raw cells (row 0 = header)
+	indent int        // item nesting level
+	marker string     // item: "•", "1.", "☐", "☑"
+	gap    bool       // preceded by a blank line
 }
 
 var (
@@ -103,7 +104,8 @@ func parse(md string) []block {
 				}
 			}
 			i--
-			add(block{kind: table, text: alignTable(rows)})
+			aligned, cells := alignTable(rows)
+			add(block{kind: table, text: aligned, rows: cells})
 			continue
 		}
 		if m := reItem.FindStringSubmatch(line); m != nil {
@@ -139,8 +141,9 @@ func parse(md string) []block {
 	return out
 }
 
-// alignTable pads pipe-table cells into columns, for a monospace block.
-func alignTable(rows []string) string {
+// alignTable pads pipe-table cells into columns, for a monospace block, and
+// returns the parsed cells for mobile-friendly rendering of wide tables.
+func alignTable(rows []string) (string, [][]string) {
 	var cells [][]string
 	var widths []int
 	for _, r := range rows {
@@ -171,7 +174,7 @@ func alignTable(rows []string) string {
 			}
 		}
 	}
-	return sb.String()
+	return sb.String(), cells
 }
 
 // --- inline
@@ -359,38 +362,147 @@ type renderer interface {
 	code(body, lang string) string
 }
 
+func renderBlock(b block, r renderer) string {
+	switch b.kind {
+	case para:
+		return spans(r, b.text)
+	case heading:
+		return r.heading(spans(r, b.text))
+	case item:
+		return strings.Repeat("    ", b.indent) + b.marker + " " + spans(r, b.text)
+	case quote:
+		return r.quote(spans(r, b.text))
+	case table:
+		if tgr, ok := r.(tg); ok && isWideTable(b.text, b.rows) {
+			return tgr.mobileTable(b.rows)
+		}
+		return r.code(b.text, b.lang)
+	case code:
+		return r.code(b.text, b.lang)
+	case rule:
+		return r.text("──────────")
+	}
+	return ""
+}
+
+func isWideTable(aligned string, rows [][]string) bool {
+	if len(rows) < 2 {
+		return false
+	}
+	if len(rows[0]) > 2 {
+		return true
+	}
+	for _, line := range strings.Split(aligned, "\n") {
+		if utf8.RuneCountInString(line) > 36 {
+			return true
+		}
+	}
+	return false
+}
+
+func blockSep(prev, cur block) string {
+	needBlank := cur.gap ||
+		cur.kind == code || cur.kind == table || cur.kind == heading || cur.kind == quote || cur.kind == rule ||
+		prev.kind == code || prev.kind == table || prev.kind == heading || prev.kind == quote || prev.kind == rule ||
+		(cur.kind == item && prev.kind != item) ||
+		(cur.kind != item && prev.kind == item)
+	if needBlank {
+		return "\n\n"
+	}
+	return "\n"
+}
+
 func render(md string, r renderer) string {
 	var sb strings.Builder
 	blocks := parse(md)
 	for i, b := range blocks {
 		if i > 0 {
-			prev := blocks[i-1]
-			sb.WriteString("\n")
-			needBlank := b.gap ||
-				b.kind == code || b.kind == table || b.kind == heading || b.kind == quote || b.kind == rule ||
-				prev.kind == code || prev.kind == table || prev.kind == heading || prev.kind == quote || prev.kind == rule ||
-				(b.kind == item && prev.kind != item) ||
-				(b.kind != item && prev.kind == item)
-			if needBlank {
-				sb.WriteString("\n")
-			}
+			sb.WriteString(blockSep(blocks[i-1], b))
 		}
-		switch b.kind {
-		case para:
-			sb.WriteString(spans(r, b.text))
-		case heading:
-			sb.WriteString(r.heading(spans(r, b.text)))
-		case item:
-			sb.WriteString(strings.Repeat("    ", b.indent) + b.marker + " " + spans(r, b.text))
-		case quote:
-			sb.WriteString(r.quote(spans(r, b.text)))
-		case code, table:
-			sb.WriteString(r.code(b.text, b.lang))
-		case rule:
-			sb.WriteString(r.text("──────────"))
-		}
+		sb.WriteString(renderBlock(b, r))
 	}
 	return strings.TrimSpace(sb.String())
+}
+
+// TelegramCollapsible renders Markdown as Telegram HTML, keeping the opening
+// ~visibleLimit bytes open and placing the remainder inside a native
+// <blockquote expandable> block (capped at maxTotal bytes so the whole reply
+// fits in a single message). truncated is true when content was omitted beyond
+// maxTotal.
+func TelegramCollapsible(md string, visibleLimit, maxTotal int) (string, bool) {
+	blocks := parse(md)
+	if len(blocks) == 0 {
+		return "", false
+	}
+	r := tg{}
+	rendered := make([]string, len(blocks))
+	for i, b := range blocks {
+		rendered[i] = renderBlock(b, r)
+	}
+	full := joinBlocks(blocks, rendered)
+	if visibleLimit <= 0 || len(full) <= visibleLimit {
+		if maxTotal > 0 && len(full) > maxTotal {
+			return truncateHTMLSafe(full, maxTotal), true
+		}
+		return full, false
+	}
+	// Pick a clean block boundary near visibleLimit (at least 1 visible block).
+	split := 1
+	visLen := len(rendered[0])
+	for i := 1; i < len(blocks); i++ {
+		addLen := len(blockSep(blocks[i-1], blocks[i])) + len(rendered[i])
+		if visLen+addLen > visibleLimit {
+			break
+		}
+		visLen += addLen
+		split = i + 1
+	}
+	if split >= len(blocks) {
+		// Single giant first block: keep it whole if it fits maxTotal, else truncate.
+		if maxTotal > 0 && len(full) > maxTotal {
+			return truncateHTMLSafe(full, maxTotal), true
+		}
+		return full, false
+	}
+	visible := joinBlocks(blocks[:split], rendered[:split])
+	rest := joinBlocks(blocks[split:], rendered[split:])
+	// Nested blockquotes are invalid in Telegram HTML: unwrap inner blockquotes.
+	rest = strings.ReplaceAll(rest, "<blockquote expandable>", "")
+	rest = strings.ReplaceAll(rest, "<blockquote>", "")
+	rest = strings.ReplaceAll(rest, "</blockquote>", "")
+
+	truncated := false
+	const wrapperOverhead = len("\n\n<blockquote expandable></blockquote>") + 32
+	if maxTotal > 0 && len(visible)+len(rest)+wrapperOverhead > maxTotal {
+		budget := maxTotal - len(visible) - wrapperOverhead
+		if budget < 200 {
+			budget = 200
+		}
+		rest = truncateHTMLSafe(rest, budget)
+		truncated = true
+	}
+	return visible + "\n\n<blockquote expandable>" + rest + "</blockquote>", truncated
+}
+
+func joinBlocks(blocks []block, rendered []string) string {
+	var sb strings.Builder
+	for i, s := range rendered {
+		if i > 0 {
+			sb.WriteString(blockSep(blocks[i-1], blocks[i]))
+		}
+		sb.WriteString(s)
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func truncateHTMLSafe(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := cutPoint(s, maxBytes-8)
+	part := strings.TrimSpace(s[:cut])
+	open := tagsOpenAfter(nil, part)
+	return part + "…" + closeTags(open)
 }
 
 func spans(r renderer, s string) string {
@@ -414,6 +526,37 @@ func (tg) code(body, lang string) string {
 		return `<pre><code class="language-` + lang + `">` + html.EscapeString(body) + "</code></pre>"
 	}
 	return "<pre>" + html.EscapeString(body) + "</pre>"
+}
+
+// mobileTable renders wide Markdown tables as compact bullets so phone screens
+// never wrap monospace columns into unreadable soup.
+func (tg) mobileTable(rows [][]string) string {
+	headers := rows[0]
+	var sb strings.Builder
+	for i, row := range rows[1:] {
+		if i > 0 {
+			sb.WriteByte('\n')
+		}
+		var parts []string
+		for j, cell := range row {
+			if strings.TrimSpace(cell) == "" {
+				continue
+			}
+			label := ""
+			if j < len(headers) {
+				label = strings.TrimSpace(headers[j])
+			}
+			if label != "" {
+				parts = append(parts, "<b>"+html.EscapeString(label)+":</b> "+html.EscapeString(cell))
+			} else {
+				parts = append(parts, html.EscapeString(cell))
+			}
+		}
+		if len(parts) > 0 {
+			sb.WriteString("• " + strings.Join(parts, " · "))
+		}
+	}
+	return sb.String()
 }
 
 func (r tg) span(sb *strings.Builder, sp span) {

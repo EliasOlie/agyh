@@ -78,6 +78,12 @@ CREATE TABLE IF NOT EXISTS telegram_msg_sessions (
 	session_ref TEXT NOT NULL,
 	created_at  INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS telegram_sent_files (
+	msg_id    INTEGER PRIMARY KEY,
+	kind      TEXT NOT NULL DEFAULT 'file',
+	sent_at   INTEGER NOT NULL,
+	delete_at INTEGER NOT NULL DEFAULT 0
+);
 `
 
 // schemaVersion bumps when the index layout changes. Projects are user data

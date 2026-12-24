@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -322,24 +323,35 @@ func (a *app) notifyStop(ctx context.Context, req hook.Request, out io.Writer) {
 	_ = bridge.NewClient(cfg).Notify(nctx, stopMessage(req, sess, last), true)
 }
 
-// stopMessage is the "agent finished" notification, in Markdown: the agent's
-// reply keeps its formatting, and the workspace and resume command are code
-// (one tap copies them on Telegram).
+// stopMessage is the "agent finished" notification, in Markdown: compact header,
+// clean body (collapsed on Telegram when long), and unobtrusive resume footer.
 func stopMessage(req hook.Request, sess model.Session, last string) string {
 	var sb strings.Builder
 	badge := agentIcon(req.Agent)
-	ws := strings.ReplaceAll(hook.ShortenHome(firstNonEmpty(req.Workspace, sess.Workspace)), "`", "'")
+	ws := shortFolder(firstNonEmpty(req.Workspace, sess.Workspace))
 	fmt.Fprintf(&sb, "✅ %s **%s** · `%s`", badge, chatfmt.EscapeMD(req.Agent), ws)
 	if sess.Title != "" {
-		sb.WriteString("\n_" + chatfmt.EscapeMD(model.Truncate(sess.Title, 100)) + "_")
+		sb.WriteString(" · _" + chatfmt.EscapeMD(model.Truncate(sess.Title, 70)) + "_")
 	}
 	if last = strings.TrimSpace(last); last != "" {
-		sb.WriteString("\n\n" + model.Truncate(last, 3200))
+		sb.WriteString("\n\n" + model.Truncate(last, 4200))
 	}
 	if id := firstNonEmpty(req.SessionID, sess.ID); id != "" {
-		sb.WriteString("\n\n────────────────────\n↩️ Responda para continuar · `agyh resume " + model.Session{ID: id}.ShortID() + "`")
+		sb.WriteString("\n\n↩️ `agyh resume " + model.Session{ID: id}.ShortID() + "`")
 	}
 	return sb.String()
+}
+
+func shortFolder(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "no workspace"
+	}
+	base := filepath.Base(p)
+	if base == "" || base == "." || base == "/" {
+		return strings.ReplaceAll(hook.ShortenHome(p), "`", "'")
+	}
+	return strings.ReplaceAll(base, "`", "'")
 }
 
 func agentIcon(agent string) string {
