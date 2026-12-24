@@ -283,6 +283,11 @@ func (b *Bridge) HandleFile(ctx context.Context, ch Channel, in Incoming) {
 	b.attached.add(path)
 
 	caption := strings.TrimSpace(in.Caption)
+	if isAudioFile(name, in.Mime) && b.transcriber != nil {
+		if handled := b.handleVoiceAudio(ctx, m, path, in.Mime, caption, reply); handled {
+			return
+		}
+	}
 	if cmd, rest, _ := strings.Cut(caption, " "); cmd == "/new" || cmd == "/novo" {
 		reply(fmt.Sprintf("📥 %s (%s)\n", m.Code(path), files.Size(n)) + b.newSession(ctx, m, strings.TrimSpace(rest)))
 		return
@@ -294,6 +299,43 @@ func (b *Bridge) HandleFile(ctx context.Context, ch Channel, in Incoming) {
 		"Send %s in the next 15 min and the file goes along, or paste the path into any session.\n"+
 		"Envie %s nos próximos 15 min e o arquivo vai junto, ou cole o caminho em qualquer sessão.",
 		m.Code(path), files.Size(n), m.Code("/new <prompt>"), m.Code("/novo <pedido>")))
+}
+
+// handleVoiceAudio transcribes an incoming voice note and routes it to /reply
+// (when replying to a session) or /new. Returns true if the audio was handled.
+func (b *Bridge) handleVoiceAudio(ctx context.Context, m Markup, path, mimeType, caption string, reply func(string)) bool {
+	cmd, rest, _ := strings.Cut(caption, " ")
+	isReplyOnly := (cmd == "/reply" || cmd == "/responder" || cmd == "/r" || cmd == "/continuar" || cmd == "/continue") &&
+		len(strings.Fields(rest)) == 1
+	if caption != "" && !isReplyOnly {
+		return false
+	}
+	tctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	text, err := b.transcriber.Transcribe(tctx, path, mimeType)
+	cancel()
+	if err != nil {
+		if !errors.Is(err, errNoTranscriber) {
+			b.log.Warn("audio transcription failed", "path", path, "err", err)
+		}
+		return false
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return false
+	}
+	// Audio was converted to text, so don't attach the raw audio file too.
+	_ = b.attached.take()
+	prefix := fmt.Sprintf("🎙️ %s\n\n", m.Escape(text))
+	if isReplyOnly {
+		reply(prefix + b.replySession(ctx, m, strings.TrimSpace(rest)+" "+text))
+		return true
+	}
+	if b.defaultRunner() != "" {
+		reply(prefix + b.newSession(ctx, m, text))
+		return true
+	}
+	reply(strings.TrimSpace(prefix))
+	return true
 }
 
 // runnerArgv builds a /new command line. Received files are listed in the

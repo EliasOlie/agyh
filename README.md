@@ -242,6 +242,11 @@ Add your own patterns in the config: `"policy": {"safe": ["^make\\s+test(\\s|$)"
 | `/get <path>` · `/arquivo` | Send me a file from this machine / Receber um arquivo desta máquina |
 | *(a photo or file)* | Saved to the inbox; the next `/new` or `/reply` takes it along (or put `/new`/`/reply` in the caption, or swipe-reply a session on Telegram) |
 | `/sync` · `/sincronizar` | Synchronize with cloud vault / Sincronizar com vault |
+| `/schedules [run <name>]` · `/agendamentos` | List or run scheduled cron tasks / Tarefas agendadas |
+| `/digest [days]` · `/resumo` | Daily or weekly activity summary by project / Resumo de sessões |
+| `/export <id>` · `/exportar` | Export a session as Markdown and send to phone / Exportar sessão em `.md` |
+| `/machines` · `/maquinas` | Show this machine and Cloud Vault snapshots / Máquinas conhecidas |
+| *(a voice note / audio)* | Auto-transcribed via `transcribe` config (Groq/OpenAI/Gemini/command) and routed to `/new` or `/reply` |
 | `/start` · `/ajuda` · `/help` | Interactive onboarding & command guide |
 | `s <id>` · `y` · `sim` · `allow` | Allow / Permitir comando |
 | `n <id>` · `nao` · `rejeitar` · `deny` | Deny / Rejeitar comando |
@@ -250,7 +255,9 @@ Add your own patterns in the config: `"policy": {"safe": ["^make\\s+test(\\s|$)"
 **Continuing sessions & long tasks:**
 - **Swipe-reply on Telegram:** replying directly to any session notification (including multipart messages — the `message_id → session` map is persisted in SQLite across bridge restarts) turns your message into `/reply <id> <text>`.
 - **No duplicate PC sessions:** before running `/reply`, the bridge checks whether that session is already active on your machine (`~/.claude/sessions/<pid>.json` for Claude Code; active process/transcript checks for `agy` and `codex`). When a Claude Code session is busy on your PC, the message is queued and handed straight to that running process on its next `Stop` hook instead of spawning a second copy.
-- **Long-running jobs:** `/new` and `/reply` run with a **3-hour** timeout, send progress heartbeats every **30 minutes**, warn **10 minutes** before timeout, and can be inspected with `/tail [id]` or stopped anytime with `/cancel [id]`.
+- **Long-running jobs:** `/new` and `/reply` run with a **3-hour** timeout, send progress heartbeats every **30 minutes** (with inline `📟 Tail` / `🛑 Cancel` buttons on Telegram), warn **10 minutes** before timeout, and can be inspected with `/tail [id]` or stopped anytime with `/cancel [id]`.
+- **Quiet hours & voice notes:** set `"bridge": {"quiet_hours": "23:00-07:00"}` to deliver non-critical notifications (`Stop` and heartbeats) silently on Telegram overnight, and `"transcribe": {"provider": "groq"|"openai"|"gemini"|"command"}` to auto-transcribe voice notes into `/new` or swipe-reply `/reply`.
+- **CLI digest & export:** run `agyh digest [--days 7] [--send]` for a project summary and `agyh export <id> [-o out.md] [--send]` to export any session to clean Markdown.
 
 ### Files, both ways
 

@@ -77,6 +77,14 @@ func init() {
 			args: "<path>", help: "send me a file from this machine / receber um arquivo desta máquina", run: cmdGet},
 		{names: []string{"sync", "sincronizar"},
 			help: "sync with the encrypted cloud vault / sincronizar com o vault", run: cmdSync},
+		{names: []string{"schedules", "agendamentos"}, aliases: []string{"cron", "schedule"},
+			args: "[run <name>]", help: "scheduled tasks / tarefas agendadas", run: cmdSchedules},
+		{names: []string{"digest", "resumo"},
+			args: "[days]", help: "daily/weekly session summary / resumo de sessões", run: cmdDigest},
+		{names: []string{"export", "exportar"},
+			args: "<id>", help: "export a session as Markdown / exportar sessão em .md", run: cmdExport},
+		{names: []string{"machines", "maquinas"}, aliases: []string{"máquinas", "machine"},
+			help: "this machine and vault snapshots / máquinas conhecidas", run: cmdMachines},
 		{names: []string{"help", "ajuda"},
 			help: "command guide / guia de comandos", run: cmdHelp},
 		// Telegram sends /start on first contact; it has its own menu entry built in.
@@ -152,16 +160,59 @@ func cmdAuto(ctx context.Context, b *Bridge, m Markup, rest string) string {
 	return b.auto(ctx, m, rest)
 }
 func cmdSync(ctx context.Context, b *Bridge, m Markup, _ string) string { return b.syncVault(ctx, m) }
+func cmdSchedules(ctx context.Context, b *Bridge, m Markup, rest string) string {
+	return b.schedulesCmd(ctx, m, rest)
+}
+func cmdDigest(ctx context.Context, b *Bridge, m Markup, rest string) string {
+	return b.digestCmd(ctx, m, rest)
+}
+func cmdExport(ctx context.Context, b *Bridge, m Markup, rest string) string {
+	return b.exportCmd(ctx, m, rest)
+}
+func cmdMachines(ctx context.Context, b *Bridge, m Markup, _ string) string {
+	return b.machinesCmd(ctx, m)
+}
 
 // HandleText processes one inbound chat message and replies on the same channel.
 func (b *Bridge) HandleText(ctx context.Context, ch Channel, text string) {
-	reply := b.Execute(withOrigin(ctx, ch), ch.Markup(), ch.Name(), strings.TrimSpace(text))
+	trimmed := strings.TrimSpace(text)
+	reply := b.Execute(withOrigin(ctx, ch), ch.Markup(), ch.Name(), trimmed)
 	if reply == "" {
 		return
+	}
+	if bs, ok := ch.(ButtonSender); ok {
+		if rows := b.replyButtons(trimmed); len(rows) > 0 {
+			if err := bs.SendButtons(ctx, reply, rows); err != nil {
+				b.log.Warn("reply failed", "channel", ch.Name(), "err", err)
+			}
+			return
+		}
 	}
 	if err := ch.Send(ctx, reply); err != nil {
 		b.log.Warn("reply failed", "channel", ch.Name(), "err", err)
 	}
+}
+
+func (b *Bridge) replyButtons(text string) [][]InlineButton {
+	if !strings.HasPrefix(text, "/") {
+		return nil
+	}
+	name, _, _ := strings.Cut(text[1:], " ")
+	name, _, _ = strings.Cut(name, "@")
+	switch strings.ToLower(name) {
+	case "running", "rodando", "ativo", "ativos", "jobs":
+		runs := b.snapshotRuns()
+		limit := min(len(runs), 4)
+		var rows [][]InlineButton
+		for _, r := range runs[:limit] {
+			rows = append(rows, []InlineButton{
+				{Text: "📟 Tail " + r.ID, Data: "cmd:/tail " + r.ID},
+				{Text: "🛑 Cancel " + r.ID, Data: "cmd:/cancel " + r.ID},
+			})
+		}
+		return rows
+	}
+	return nil
 }
 
 // Execute runs a command and returns the reply text (empty for no reply).

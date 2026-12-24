@@ -348,6 +348,9 @@ func (b *Bridge) replySession(ctx context.Context, m Markup, rest string) string
 					header = fmt.Sprintf("❌ %s %s falhou · %s · %s\n%s", badge, m.Bold(sess.Agent), m.Code(shortWS(dir)), took, m.Escape(err.Error()))
 				}
 			}
+			if tag := b.machineTag(); tag != "" {
+				header = tag + " · " + header
+			}
 			var sb strings.Builder
 			sb.WriteString(header)
 			if sess.Title != "" {
@@ -415,13 +418,25 @@ func (b *Bridge) launchTrackedRun(
 					case <-ticker.C:
 						elapsed := time.Since(run.StartedAt).Round(time.Second)
 						snippet := run.out.Tail(400)
-						b.Broadcast(context.Background(), func(m Markup) string {
-							msg := fmt.Sprintf("⏱️ %s %s (%s) ainda rodando há %s em %s · /tail %s · /cancel %s",
-								agentEmoji(run.Agent), m.Bold(run.Agent), m.Code(run.ID), elapsed, m.Code(shortWS(run.Dir)), run.ID, run.ID)
+						hbCtx := context.Background()
+						if InQuietHours(b.cfg.Bridge.QuietHours, time.Now()) {
+							hbCtx = WithSilent(hbCtx)
+						}
+						b.BroadcastButtons(hbCtx, func(m Markup) (string, [][]InlineButton) {
+							prefix := ""
+							if tag := b.machineTag(); tag != "" {
+								prefix = tag + " · "
+							}
+							msg := fmt.Sprintf("⏱️ %s%s %s (%s) ainda rodando há %s em %s · /tail %s · /cancel %s",
+								prefix, agentEmoji(run.Agent), m.Bold(run.Agent), m.Code(run.ID), elapsed, m.Code(shortWS(run.Dir)), run.ID, run.ID)
 							if snippet != "" {
 								msg += "\n\n" + m.Pre(snippet, "")
 							}
-							return msg
+							rows := [][]InlineButton{{
+								{Text: "📟 Tail", Data: "cmd:/tail " + run.ID},
+								{Text: "🛑 Cancel", Data: "cmd:/cancel " + run.ID},
+							}}
+							return msg, rows
 						})
 					case <-stopHB:
 						return

@@ -23,8 +23,31 @@ type WhatsApp struct {
 }
 
 type Bridge struct {
-	Addr   string `json:"addr"`
-	Secret string `json:"secret,omitempty"`
+	Addr       string `json:"addr"`
+	Secret     string `json:"secret,omitempty"`
+	Machine    string `json:"machine,omitempty"`
+	QuietHours string `json:"quiet_hours,omitempty"` // e.g. "23:00-07:00" (local time)
+}
+
+// Transcribe configures automatic speech-to-text for voice notes sent to the bridge.
+type Transcribe struct {
+	// Provider is "groq", "openai", "gemini", "command", or "" (auto-detect).
+	Provider string `json:"provider,omitempty"`
+	APIKey   string `json:"api_key,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Language string `json:"language,omitempty"`
+	// Command runs a local transcriber when Provider=="command" ("{file}" is replaced).
+	Command []string `json:"command,omitempty"`
+}
+
+// Schedule runs a headless agent task on a 5-field cron schedule inside the bridge.
+type Schedule struct {
+	Name      string `json:"name"`
+	Cron      string `json:"cron"` // "min hour dom month dow", e.g. "0 8 * * 1-5"
+	Agent     string `json:"agent,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
+	Prompt    string `json:"prompt"`
+	Disabled  bool   `json:"disabled,omitempty"`
 }
 
 type Policy struct {
@@ -93,12 +116,14 @@ func (s Sync) TranscriptsEnabled() bool { return s.Transcripts == nil || *s.Tran
 func (s Sync) KitEnabled() bool { return s.Kit == nil || *s.Kit }
 
 type Config struct {
-	Bridge   Bridge   `json:"bridge"`
-	Telegram Telegram `json:"telegram"`
-	WhatsApp WhatsApp `json:"whatsapp"`
-	Policy   Policy   `json:"policy"`
-	Sync     Sync     `json:"sync"`
-	Files    Files    `json:"files,omitzero"`
+	Bridge     Bridge     `json:"bridge"`
+	Telegram   Telegram   `json:"telegram"`
+	WhatsApp   WhatsApp   `json:"whatsapp"`
+	Policy     Policy     `json:"policy"`
+	Sync       Sync       `json:"sync"`
+	Files      Files      `json:"files,omitzero"`
+	Transcribe Transcribe `json:"transcribe,omitzero"`
+	Schedules  []Schedule `json:"schedules,omitempty"`
 	// ApprovalTimeoutSec is how long a hook waits for a remote decision.
 	ApprovalTimeoutSec int `json:"approval_timeout_sec"`
 	// Runners start a new headless session from chat (/new). "{prompt}" is replaced.
@@ -244,4 +269,16 @@ func (c *Config) EnsureSecret() (bool, error) {
 
 func (c *Config) ApprovalTimeout() time.Duration {
 	return time.Duration(c.ApprovalTimeoutSec) * time.Second
+}
+
+// MachineName returns the human-friendly name of this machine.
+func (c *Config) MachineName() string {
+	if c.Bridge.Machine != "" {
+		return c.Bridge.Machine
+	}
+	if c.Sync.Machine != "" {
+		return c.Sync.Machine
+	}
+	h, _ := os.Hostname()
+	return h
 }
