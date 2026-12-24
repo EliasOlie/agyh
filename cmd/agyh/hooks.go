@@ -48,7 +48,7 @@ func (a *app) hookCmd() *cobra.Command {
 				out.Write(hook.Output(agent, policy.Ask, "agyh config error: "+err.Error()))
 				return nil
 			}
-			if policyOnly && os.Getenv("AGYH_HEADLESS") != "1" {
+			if policyOnly && (os.Getenv("AGYH_HEADLESS") != "1" || os.Getenv(bridge.HubTaskVar) != "") {
 				// Only the local policy: block fatal commands (in any mode,
 				// auto included) and let read-only ones through. Anything else
 				// gets no output, so the agent's own permission flow (and the

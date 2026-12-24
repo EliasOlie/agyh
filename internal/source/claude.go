@@ -45,6 +45,7 @@ type claudeRecord struct {
 	IsSidechain bool   `json:"isSidechain"`
 	CustomTitle string `json:"customTitle"`
 	Summary     string `json:"summary"`
+	Entrypoint  string `json:"entrypoint"` // "cli", "claude-desktop"...; "sdk-*" is headless
 	Message     *struct {
 		Role    string          `json:"role"`
 		Content json.RawMessage `json:"content"`
@@ -61,6 +62,7 @@ func (c *Claude) Load(ctx context.Context, ref Ref) (model.Session, []model.Mess
 	var (
 		msgs                 []model.Message
 		customTitle, summary string
+		headless, person     bool
 	)
 	err := eachJSONLine(ctx, ref.Path, func(raw []byte) error {
 		var r claudeRecord
@@ -78,6 +80,11 @@ func (c *Claude) Load(ctx context.Context, ref Ref) (model.Session, []model.Mess
 		}
 		if s.Workspace == "" && r.Cwd != "" {
 			s.Workspace = r.Cwd
+		}
+		if strings.HasPrefix(r.Entrypoint, "sdk") {
+			headless = true
+		} else if r.Entrypoint != "" {
+			person = true
 		}
 		switch r.Type {
 		case "custom-title":
@@ -104,6 +111,10 @@ func (c *Claude) Load(ctx context.Context, ref Ref) (model.Session, []model.Mess
 		return s, nil, err
 	}
 	s.Title = firstNonEmpty(customTitle, summary, firstUserText(msgs))
+	if headless && !person {
+		s.Origin = model.OriginScript
+	}
+	markHubTask(&s, msgs)
 	s.Preview = lastAssistantText(msgs, 160)
 	s.Messages = len(msgs)
 	if s.UpdatedAt.IsZero() {

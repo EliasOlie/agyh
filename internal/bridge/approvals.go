@@ -20,6 +20,7 @@ type Decision struct {
 	Verdict policy.Verdict
 	Reason  string
 	By      string // "telegram", "whatsapp", "terminal", "auto", "timeout"
+	Publish bool   // hub tasks only: this task may also push and deploy
 }
 
 // Approval is one pending tool call. The first decision wins; later ones are ignored.
@@ -112,6 +113,13 @@ func (a *Approvals) Resolve(id string, d Decision) (*Approval, bool) {
 		won = true
 	})
 	return ap, won
+}
+
+func (a *Approvals) isHubTask(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ap := a.pending[id]
+	return ap != nil && ap.Req.Tool == hubTaskTool
 }
 
 func (a *Approvals) Pending() []*Approval {

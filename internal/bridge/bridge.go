@@ -22,6 +22,7 @@ import (
 	"github.com/EliasOlie/agyh/internal/agentkit"
 	"github.com/EliasOlie/agyh/internal/config"
 	"github.com/EliasOlie/agyh/internal/hook"
+	"github.com/EliasOlie/agyh/internal/limits"
 	"github.com/EliasOlie/agyh/internal/policy"
 	"github.com/EliasOlie/agyh/internal/store"
 	vaultsync "github.com/EliasOlie/agyh/internal/sync"
@@ -82,11 +83,21 @@ type Bridge struct {
 	runTimeout    time.Duration
 	runWarnBefore time.Duration
 	runHeartbeat  time.Duration
-	followMu      sync.Mutex
-	followups     map[string][]string
+	followSlow    map[string]bool // queued sessions you were told are taking long
 	runsMu        sync.Mutex
 	runs          map[string]*activeRun
 	runSeq        atomic.Int64
+
+	// Hub tasks (hubtask.go): who may start one without asking, and until when.
+	hubMu    sync.Mutex
+	hubAuto  map[string]hubAutoGrant
+	hubTasks map[string]*hubTask
+
+	// Plan limits of the installed agents (limits.go).
+	limitsRead func(context.Context) []limits.Report
+	limitsMu   sync.Mutex
+	limitsLast []limits.Report
+	limitsAt   time.Time
 
 	mu       sync.RWMutex
 	channels []Channel
@@ -131,11 +142,13 @@ func New(o Options) *Bridge {
 		b.homes = agentkit.All
 	}
 	b.liveSession = findLiveSession
+	b.limitsRead = limits.Read
+	b.hubAuto, b.hubTasks = map[string]hubAutoGrant{}, map[string]*hubTask{}
 	b.transcriber = newDefaultTranscriber(o.Config.Transcribe)
 	b.runTimeout = 3 * time.Hour
 	b.runWarnBefore = 10 * time.Minute
 	b.runHeartbeat = 30 * time.Minute
-	b.followups = make(map[string][]string)
+	b.followSlow = map[string]bool{}
 	b.runs = make(map[string]*activeRun)
 	return b
 }
@@ -184,8 +197,19 @@ func (b *Bridge) Serve(ctx context.Context) error {
 	if b.cfg.Sync.AutoSyncEnabled() {
 		go b.runAutoSync(ctx)
 	}
+	go b.watchFollowups(ctx)
 	if len(b.cfg.Schedules) > 0 {
 		go b.runScheduler(ctx)
+	}
+	if b.cfg.Hub.URL != "" {
+		if link, err := newHubLink(b); err != nil {
+			b.log.Error("hub link is off", "err", err)
+		} else {
+			go link.run(ctx)
+		}
+	}
+	if b.cfg.Limits.Alerts || b.cfg.Hub.URL != "" {
+		go b.watchLimits(ctx)
 	}
 	b.log.Info("bridge listening", "addr", b.cfg.Bridge.Addr, "channels", len(b.Channels()))
 	select {
@@ -284,6 +308,11 @@ func (b *Bridge) AskHuman(ctx context.Context, id string, req hook.Request) (Dec
 	if req.SessionID != "" && b.approvals.IsAuto(req.Agent+":"+req.SessionID) {
 		return Decision{Verdict: policy.Allow, Reason: "autonomous mode", By: "auto"}, id
 	}
+	return b.ask(ctx, id, req, b.cfg.ApprovalTimeout())
+}
+
+// ask prompts every channel and waits for a person, up to timeout.
+func (b *Bridge) ask(ctx context.Context, id string, req hook.Request, timeout time.Duration) (Decision, string) {
 	channels := b.Channels()
 	if len(channels) == 0 {
 		return Decision{Verdict: policy.Ask, Reason: "no chat channel connected", By: "bridge"}, id
@@ -294,7 +323,7 @@ func (b *Bridge) AskHuman(ctx context.Context, id string, req hook.Request) (Dec
 			b.log.Warn("prompt approval failed", "channel", c.Name(), "err", err)
 		}
 	}
-	timer := time.NewTimer(b.cfg.ApprovalTimeout())
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case <-ap.Done():
@@ -365,99 +394,13 @@ func (b *Bridge) handleNotify(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// EnqueueFollowup stores a phone message to be delivered to a live PC session
-// on its next Stop hook instead of spawning a duplicate concurrent process.
-func (b *Bridge) EnqueueFollowup(agent, sessionID, prompt string) {
-	if agent == "" || sessionID == "" || strings.TrimSpace(prompt) == "" {
-		return
-	}
-	key := agent + ":" + sessionID
-	b.followMu.Lock()
-	if b.followups == nil {
-		b.followups = make(map[string][]string)
-	}
-	b.followups[key] = append(b.followups[key], prompt)
-	b.followMu.Unlock()
-}
-
-// PopFollowup drains all queued phone messages for a session.
-func (b *Bridge) PopFollowup(agent, sessionID string) (string, bool) {
-	if agent == "" || sessionID == "" {
-		return "", false
-	}
-	key := agent + ":" + sessionID
-	b.followMu.Lock()
-	msgs := b.followups[key]
-	delete(b.followups, key)
-	b.followMu.Unlock()
-	if len(msgs) == 0 {
-		return "", false
-	}
-	return strings.Join(msgs, "\n\n"), true
-}
-
-// QueuedFollowup summarizes phone messages waiting for a busy PC session.
-type QueuedFollowup struct {
-	Agent     string
-	SessionID string
-	Messages  []string
-}
-
-// QueuedFollowups returns a snapshot of all queued follow-ups.
-func (b *Bridge) QueuedFollowups() []QueuedFollowup {
-	b.followMu.Lock()
-	defer b.followMu.Unlock()
-	out := make([]QueuedFollowup, 0, len(b.followups))
-	for k, msgs := range b.followups {
-		if len(msgs) == 0 {
-			continue
-		}
-		agent, sid, _ := strings.Cut(k, ":")
-		out = append(out, QueuedFollowup{
-			Agent:     agent,
-			SessionID: sid,
-			Messages:  append([]string(nil), msgs...),
-		})
-	}
-	return out
-}
-
-// CancelFollowup removes queued follow-ups whose session id matches ref (exact
-// or prefix).
-func (b *Bridge) CancelFollowup(ref string) (QueuedFollowup, bool) {
-	ref = strings.TrimSpace(ref)
-	if ref == "" {
-		return QueuedFollowup{}, false
-	}
-	b.followMu.Lock()
-	defer b.followMu.Unlock()
-	for k, msgs := range b.followups {
-		agent, sid, _ := strings.Cut(k, ":")
-		if sid == ref || strings.HasPrefix(sid, ref) || k == ref {
-			delete(b.followups, k)
-			return QueuedFollowup{Agent: agent, SessionID: sid, Messages: msgs}, true
-		}
-	}
-	return QueuedFollowup{}, false
-}
-
-func (b *Bridge) handlePopFollowup(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Agent     string `json:"agent"`
-		SessionID string `json:"session_id"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
-		return
-	}
-	prompt, _ := b.PopFollowup(in.Agent, in.SessionID)
-	writeJSON(w, http.StatusOK, map[string]string{"prompt": prompt})
-}
-
 // Decide resolves an approval (first answer wins) and updates every channel.
 // With auto=true the whole session switches to autonomous mode.
 // It returns the effective decision, which may be an earlier one.
 func (b *Bridge) Decide(ctx context.Context, id string, d Decision, auto bool) Decision {
+	if d.Publish && !b.approvals.isHubTask(id) {
+		d.Publish = false // means nothing for any other request
+	}
 	ap, won := b.approvals.Resolve(id, d)
 	if ap == nil {
 		return Decision{Verdict: policy.Ask, Reason: "approval not found or already decided", By: "bridge"}

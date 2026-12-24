@@ -31,6 +31,7 @@ type listFlags struct {
 	project   string
 	workspace string
 	all       bool
+	agents    bool
 	json      bool
 }
 
@@ -39,13 +40,15 @@ func (f *listFlags) bind(cmd *cobra.Command) {
 	cmd.Flags().StringVarP(&f.agent, "agent", "a", "", "only this agent (agy, claude, codex)")
 	cmd.Flags().StringVarP(&f.project, "project", "p", "", "only sessions saved in this project")
 	cmd.Flags().StringVarP(&f.workspace, "workspace", "w", "", "only sessions whose workspace contains this text")
-	cmd.Flags().BoolVar(&f.all, "all", false, "include sub-agent sessions")
+	cmd.Flags().BoolVar(&f.all, "all", false, "include sub-agent sessions and the ones started by agents")
+	cmd.Flags().BoolVar(&f.agents, "agents", false, "only sessions started by agents (scripts and remote assistants)")
 	cmd.Flags().BoolVar(&f.json, "json", false, "print JSON")
 }
 
 func (f *listFlags) filter() store.Filter {
 	return store.Filter{Agent: f.agent, Project: f.project, Workspace: f.workspace,
-		IncludeSubs: f.all || f.project != "", Limit: f.limit}
+		IncludeSubs: f.all || f.project != "", Limit: f.limit,
+		HideAgents: !f.all && !f.agents && f.project == "", OnlyAgents: f.agents}
 }
 
 func (a *app) lsCmd() *cobra.Command {
@@ -65,6 +68,7 @@ func (a *app) lsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer hiddenNote(cmd, st, "", f.filter())
 			return printHits(cmd.OutOrStdout(), hits, f.json, projectColors(cmd.Context(), st))
 		},
 	}
@@ -88,11 +92,19 @@ func (a *app) searchCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer hiddenNote(cmd, st, joinArgs(args), f.filter())
 			return printHits(cmd.OutOrStdout(), hits, f.json, projectColors(cmd.Context(), st))
 		},
 	}
 	f.bind(cmd)
 	return cmd
+}
+
+// hiddenNote goes to stderr: --json and pipes stay clean.
+func hiddenNote(cmd *cobra.Command, st *store.Store, text string, f store.Filter) {
+	if n, err := st.HiddenAgents(cmd.Context(), text, f); err == nil && n > 0 {
+		fmt.Fprintf(cmd.ErrOrStderr(), "🤖 %d started by agents hidden (--agents shows them, --all shows everything)\n", n)
+	}
 }
 
 func printHits(w io.Writer, hits []store.Hit, asJSON bool, pcolors map[string]string) error {
@@ -111,7 +123,7 @@ func printHits(w io.Writer, hits []store.Hit, asJSON bool, pcolors map[string]st
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tAGENT\tUPDATED\tTITLE\tWORKSPACE")
 	for _, h := range hits {
-		title := model.Truncate(h.Title, 60)
+		title := model.Truncate(h.Label(), 60)
 		if len(h.Projects) > 0 {
 			title += "  " + projectTags(h.Projects, pcolors)
 		}
@@ -422,6 +434,12 @@ func (a *app) startSession(ctx context.Context, n NewSession) error {
 		st.Close()
 		if err != nil {
 			return err
+		}
+	}
+	if n.Prompt != "" {
+		if st, err := a.open(); err == nil {
+			_ = st.RememberPrompt(ctx, n.Agent, n.Prompt)
+			st.Close()
 		}
 	}
 	return launch(n.Dir, argv)

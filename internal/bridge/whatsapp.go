@@ -258,6 +258,14 @@ func (w *WhatsApp) SendFile(ctx context.Context, f OutFile) error {
 
 func (w *WhatsApp) PromptApproval(ctx context.Context, a *Approval) error {
 	m := w.Markup()
+	if fromHub(a) {
+		text := approvalText(m, a) + fmt.Sprintf("\n\nResponda / Reply:\n• %s: aprovar / allow\n• %s: rejeitar / deny",
+			m.Code("s "+a.ID), m.Code("n "+a.ID))
+		if a.Req.Tool == hubTaskTool {
+			text += fmt.Sprintf("\n• %s: aprovar com push e deploy / allow push and deploy 🚀", m.Code("publicar "+a.ID))
+		}
+		return w.Send(ctx, text)
+	}
 	return w.Send(ctx, approvalText(m, a)+fmt.Sprintf(
 		"\n\nResponda / Reply:\n• %s ou %s: aprovar / allow\n• %s ou %s: rejeitar / deny\n• %s ou %s: liberar sessão inteira / whole session ⚡",
 		m.Code("s "+a.ID), m.Code("y "+a.ID),

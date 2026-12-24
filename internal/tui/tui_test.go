@@ -145,3 +145,34 @@ func TestProjectPrompt(t *testing.T) {
 		t.Fatalf("project not saved: %+v (status %q)", ps, m.status)
 	}
 }
+
+func TestOpenedFolderComesFirstAndAgentsAreHidden(t *testing.T) {
+	st := seeded(t, "agy", "claude")
+	ctx := context.Background()
+	for id, s := range map[string]model.Session{
+		"here0000": {Title: "Older but here", Workspace: "/dev/shop/src"},
+		"robot000": {Title: "Narration", Workspace: "/dev/shop", Origin: model.OriginScript},
+	} {
+		s.Agent, s.ID, s.Path, s.UpdatedAt = "agy", id, id, time.Now().Add(-48*time.Hour)
+		if err := st.Upsert(ctx, s, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := New(ctx, st, Options{Here: "/dev/shop"})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	if len(m.hits) != 3 || m.here != 1 || m.hits[0].ID != "here0000" || m.hidden != 1 {
+		t.Fatalf("hits %+v here %d hidden %d", m.hits, m.here, m.hidden)
+	}
+	v := m.View()
+	if a, b, c := strings.Index(v, "Older but here"), strings.Index(v, "other folders"), strings.Index(v, "Pix refunds"); a < 0 || a > b || b > c {
+		t.Fatalf("order %d %d %d:\n%s", a, b, c, v)
+	}
+	send(m, tea.KeyMsg{Type: tea.KeyCtrlT})
+	if len(m.hits) != 1 || m.hits[0].ID != "robot000" || !strings.Contains(m.View(), "🤖 Narration") {
+		t.Fatalf("agents only: %+v", m.hits)
+	}
+	send(m, tea.KeyMsg{Type: tea.KeyCtrlT})
+	if len(m.hits) != 4 {
+		t.Fatalf("all: %+v", m.hits)
+	}
+}

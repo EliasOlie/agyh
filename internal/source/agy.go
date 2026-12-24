@@ -47,6 +47,7 @@ func (a *Agy) Refs(ctx context.Context) ([]Ref, error) {
 	}
 	defer rows.Close()
 
+	typed, since := a.typedPrompts(ctx)
 	var refs []Ref
 	for rows.Next() {
 		var (
@@ -72,6 +73,9 @@ func (a *Agy) Refs(ctx context.Context) ([]Ref, error) {
 			Status:    strings.TrimPrefix(status, "CASCADE_RUN_STATUS_"),
 			Parent:    parent,
 		}
+		if !since.IsZero() && !typed[id] && parent == "" {
+			meta.Origin = model.OriginScript // Load clears it when older than the prompt history
+		}
 		ref := Ref{Agent: "agy", ID: id, Path: a.transcript(id), ModTime: updated, Meta: meta}
 		if st, err := os.Stat(ref.Path); err == nil && st.ModTime().After(ref.ModTime) {
 			ref.ModTime = st.ModTime()
@@ -79,6 +83,27 @@ func (a *Agy) Refs(ctx context.Context) ([]Ref, error) {
 		refs = append(refs, ref)
 	}
 	return refs, rows.Err()
+}
+
+// typedPrompts reads history.jsonl, where agy records what is typed in its
+// prompt: the conversations found there, and since when it records them. A
+// headless run (agy -p) never gets there.
+func (a *Agy) typedPrompts(ctx context.Context) (typed map[string]bool, since time.Time) {
+	typed = map[string]bool{}
+	_ = eachJSONLine(ctx, filepath.Join(a.root, "history.jsonl"), func(raw []byte) error {
+		var r struct {
+			ID        string `json:"conversationId"`
+			Timestamp int64  `json:"timestamp"` // ms
+		}
+		if json.Unmarshal(raw, &r) == nil && r.ID != "" {
+			typed[r.ID] = true
+			if at := time.UnixMilli(r.Timestamp); since.IsZero() || at.Before(since) {
+				since = at
+			}
+		}
+		return nil
+	})
+	return typed, since
 }
 
 type agyStep struct {
@@ -126,6 +151,12 @@ func (a *Agy) Load(ctx context.Context, ref Ref) (model.Session, []model.Message
 	if s.StartedAt.IsZero() {
 		s.StartedAt = s.UpdatedAt
 	}
+	if s.Origin == model.OriginScript {
+		if _, since := a.typedPrompts(ctx); s.StartedAt.Before(since) {
+			s.Origin = ""
+		}
+	}
+	markHubTask(&s, msgs)
 	return s, msgs, nil
 }
 

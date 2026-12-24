@@ -66,7 +66,7 @@ func (s *Store) UpsertMany(ctx context.Context, items []Item) error {
 // sessionWriter holds the prepared statements of one write transaction, so a
 // batch compiles each statement once instead of once per session.
 type sessionWriter struct {
-	upsertMeta, deleteText, insertText *sql.Stmt
+	upsertMeta, deleteText, insertText, ownPrompt *sql.Stmt
 }
 
 func newSessionWriter(ctx context.Context, tx *sql.Tx) (*sessionWriter, error) {
@@ -82,15 +82,16 @@ func newSessionWriter(ctx context.Context, tx *sql.Tx) (*sessionWriter, error) {
 	}
 	// RETURNING yields the rowid for both the insert and the update path.
 	w.upsertMeta = prep(`
-		INSERT INTO sessions (agent, id, title, preview, workspace, started_at, updated_at, messages, status, parent, path, mtime)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO sessions (agent, id, title, preview, workspace, started_at, updated_at, messages, status, parent, path, mtime, origin)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(agent, id) DO UPDATE SET
 			title=excluded.title, preview=excluded.preview, workspace=excluded.workspace,
 			started_at=excluded.started_at, updated_at=excluded.updated_at, messages=excluded.messages,
-			status=excluded.status, parent=excluded.parent, path=excluded.path, mtime=excluded.mtime
+			status=excluded.status, parent=excluded.parent, path=excluded.path, mtime=excluded.mtime, origin=excluded.origin
 		RETURNING rid`)
 	w.deleteText = prep(`DELETE FROM sessions_fts WHERE rowid = ?`)
 	w.insertText = prep(`INSERT INTO sessions_fts (rowid, title, workspace, body) VALUES (?, ?, ?, ?)`)
+	w.ownPrompt = prep(`SELECT count(*) FROM own_prompts WHERE agent = ? AND hash = ?`)
 	if err != nil {
 		w.close()
 		return nil, err
@@ -99,7 +100,7 @@ func newSessionWriter(ctx context.Context, tx *sql.Tx) (*sessionWriter, error) {
 }
 
 func (w *sessionWriter) close() {
-	for _, st := range []*sql.Stmt{w.upsertMeta, w.deleteText, w.insertText} {
+	for _, st := range []*sql.Stmt{w.upsertMeta, w.deleteText, w.insertText, w.ownPrompt} {
 		if st != nil {
 			st.Close()
 		}
@@ -107,11 +108,20 @@ func (w *sessionWriter) close() {
 }
 
 func (w *sessionWriter) upsert(ctx context.Context, sess model.Session, msgs []model.Message) error {
+	if sess.Origin == model.OriginScript {
+		own, err := w.startedByYou(ctx, sess.Agent, msgs)
+		if err != nil {
+			return err
+		}
+		if own {
+			sess.Origin = ""
+		}
+	}
 	var rid int64
 	if err := w.upsertMeta.QueryRowContext(ctx,
 		sess.Agent, sess.ID, sess.Title, sess.Preview, sess.Workspace,
 		unix(sess.StartedAt), unix(sess.UpdatedAt), sess.Messages, sess.Status, sess.Parent,
-		sess.Path, sess.ModTime.UnixNano()).Scan(&rid); err != nil {
+		sess.Path, sess.ModTime.UnixNano(), sess.Origin).Scan(&rid); err != nil {
 		return err
 	}
 	if _, err := w.deleteText.ExecContext(ctx, rid); err != nil {
@@ -233,9 +243,9 @@ func (s *Store) Resolve(ctx context.Context, ref string) (model.Session, error) 
 	return model.Session{}, &ErrAmbiguous{Matches: ms}
 }
 
-// Latest returns the most recently active top-level session (optionally for one agent).
+// Latest returns the most recently active top-level session a person started (optionally for one agent).
 func (s *Store) Latest(ctx context.Context, agent string) (model.Session, error) {
-	hits, err := s.List(ctx, Filter{Agent: agent, Limit: 1})
+	hits, err := s.List(ctx, Filter{Agent: agent, Limit: 1, HideAgents: true})
 	if err != nil {
 		return model.Session{}, err
 	}
@@ -302,4 +312,23 @@ func fromUnix(v int64) time.Time {
 		return time.Time{}
 	}
 	return time.Unix(v, 0)
+}
+
+// LastUsed returns every workspace with sessions and when it was last active.
+func (s *Store) LastUsed(ctx context.Context) (map[string]time.Time, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT workspace, max(updated_at) FROM sessions WHERE workspace <> '' GROUP BY workspace`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var w string
+		var at int64
+		if err := rows.Scan(&w, &at); err != nil {
+			return nil, err
+		}
+		out[w] = fromUnix(at)
+	}
+	return out, rows.Err()
 }

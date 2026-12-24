@@ -159,3 +159,20 @@ func dirExists(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && st.IsDir()
 }
+
+// markHubTask labels a session started by a remote assistant and titles it
+// with the task instead of the rules every such prompt starts with.
+func markHubTask(s *model.Session, msgs []model.Message) {
+	for _, m := range msgs {
+		if m.Role != "user" {
+			continue
+		}
+		if from, task, ok := model.ParseHubPrompt(m.Text); ok {
+			s.Origin = model.OriginHub + from
+			if s.Title == "" || strings.HasPrefix(s.Title, model.HubPromptStart) {
+				s.Title = from + ": " + model.Truncate(task, 100)
+			}
+		}
+		return
+	}
+}

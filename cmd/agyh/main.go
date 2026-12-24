@@ -20,6 +20,7 @@ import (
 	"github.com/EliasOlie/agyh/internal/source"
 	"github.com/EliasOlie/agyh/internal/store"
 	"github.com/EliasOlie/agyh/internal/tui"
+	"github.com/EliasOlie/agyh/internal/workspace"
 )
 
 var version = "dev"
@@ -70,7 +71,12 @@ Run without arguments for the interactive browser.`,
 			if cfg, err := config.Load(); err == nil {
 				workspaces = cfg.Workspaces
 			}
-			res, err := tui.Run(cmd.Context(), st, tui.Options{Query: joinArgs(args), Project: project,
+			here := ""
+			if wd, err := os.Getwd(); err == nil {
+				home, _ := os.UserHomeDir()
+				here = workspace.Root(wd, home)
+			}
+			res, err := tui.Run(cmd.Context(), st, tui.Options{Query: joinArgs(args), Project: project, Here: here,
 				Remote: remoteStatus(cmd.Context()), Workspaces: workspaces})
 			st.Close()
 			if err != nil {
@@ -90,7 +96,7 @@ Run without arguments for the interactive browser.`,
 	root.Flags().StringVarP(&project, "project", "p", "", "open the browser inside one project")
 	root.AddCommand(
 		a.lsCmd(), a.searchCmd(), a.showCmd(), a.resumeCmd(), a.newCmd(), a.indexCmd(), a.projectCmd(),
-		a.digestCmd(), a.exportCmd(),
+		a.digestCmd(), a.exportCmd(), a.limitsCmd(),
 		a.hookCmd(), a.bridgeCmd(), a.connectCmd(), installHooksCmd(), sendCmd(), kitCmd(), a.syncCmd(), a.doctorCmd(), skillsCmd(), mcpCmd(),
 	)
 	return root

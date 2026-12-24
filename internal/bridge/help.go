@@ -45,6 +45,6 @@ func (b *Bridge) help(m Markup) string {
 		fmt.Fprintf(&sb, "%s — %s\n", m.Escape(line), m.Escape(c.help))
 	}
 	sb.WriteString("\n" + m.Bold("Aprovações / Approvals:") + " Toque nos botões ou responda " + m.Code("s <id>") + " (sim/allow), " +
-		m.Code("n <id>") + " (não/deny) ou " + m.Code("a <id>") + " (autônomo/always).")
+		m.Code("n <id>") + " (não/deny) ou " + m.Code("a <id>") + " (autônomo/always). Tarefa do hub com push e deploy / hub task with push and deploy: " + m.Code("publicar <id>") + ".")
 	return sb.String()
 }

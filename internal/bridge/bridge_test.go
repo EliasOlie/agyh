@@ -81,14 +81,19 @@ type fakeRunner struct {
 	mu   sync.Mutex
 	dir  string
 	argv []string
+	env  []string
+	out  string // default "all good"
 	done chan struct{}
 }
 
-func (r *fakeRunner) Run(_ context.Context, dir string, argv []string) (string, error) {
+func (r *fakeRunner) Run(ctx context.Context, dir string, argv []string) (string, error) {
 	r.mu.Lock()
-	r.dir, r.argv = dir, argv
+	r.dir, r.argv, r.env = dir, argv, runEnv(ctx)
 	r.mu.Unlock()
 	defer close(r.done)
+	if r.out != "" {
+		return r.out, nil
+	}
 	return "all good", nil
 }
 

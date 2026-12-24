@@ -514,8 +514,10 @@ func (t *Telegram) handle(ctx context.Context, b *Bridge, u TgUpdate) {
 				v = policy.Allow
 			case "auto":
 				v, auto = policy.Allow, true
+			case "publish":
+				v = policy.Allow
 			}
-			d := b.Decide(ctx, id, Decision{Verdict: v, Reason: "answered on telegram", By: "telegram"}, auto)
+			d := b.Decide(ctx, id, Decision{Verdict: v, Reason: "answered on telegram", By: "telegram", Publish: action == "publish"}, auto)
 			if d.By == "bridge" {
 				text = "Already decided or expired"
 			}
@@ -692,14 +694,14 @@ func extractSessionRef(msg *tgMessage) string {
 	return ""
 }
 
-// Callback data: "ap:<id>:<allow|deny|auto>".
+// Callback data: "ap:<id>:<allow|deny|auto|publish>".
 func parseCallback(data string) (id, action string, ok bool) {
 	parts := strings.Split(data, ":")
 	if len(parts) != 3 || parts[0] != "ap" {
 		return "", "", false
 	}
 	switch parts[2] {
-	case "allow", "deny", "auto":
+	case "allow", "deny", "auto", "publish":
 		return parts[1], parts[2], true
 	}
 	return "", "", false
@@ -787,6 +789,11 @@ func (t *Telegram) withRetry(ctx context.Context, call func() error) error {
 // approvalText shows a shell command as a code block (copyable on
 // Telegram); other tools as inline code.
 func approvalText(m Markup, a *Approval) string {
+	if fromHub(a) {
+		// Shown whole: you approve exactly this text.
+		return fmt.Sprintf("🤝 %s pede sua aprovação / asks for your approval\n\n%s\n\nid %s",
+			m.Bold(a.Req.Agent), m.Escape(a.Req.Summary), m.Code(a.ID))
+	}
 	what := m.Code(model.Truncate(a.Req.Describe(), 900))
 	if a.Req.IsShell() {
 		what = m.Pre(model.Truncate(a.Req.Command, 900), "bash")
@@ -797,12 +804,22 @@ func approvalText(m Markup, a *Approval) string {
 }
 
 func (t *Telegram) PromptApproval(ctx context.Context, a *Approval) error {
-	kb := map[string]any{"inline_keyboard": [][]map[string]string{{
+	rows := [][]map[string]string{{
 		{"text": "✅ Permitir · Allow", "callback_data": "ap:" + a.ID + ":allow"},
 		{"text": "❌ Negar · Deny", "callback_data": "ap:" + a.ID + ":deny"},
-	}, {
-		{"text": "⚡ Permitir sessão · Whole session", "callback_data": "ap:" + a.ID + ":auto"},
-	}}}
+	}}
+	switch {
+	case a.Req.Tool == hubTaskTool:
+		rows[0][0]["text"] = "✅ Só preparar · No push"
+		rows = append(rows, []map[string]string{
+			{"text": "🚀 Permitir e publicar · Allow push + deploy", "callback_data": "ap:" + a.ID + ":publish"},
+		})
+	case !fromHub(a):
+		rows = append(rows, []map[string]string{
+			{"text": "⚡ Permitir sessão · Whole session", "callback_data": "ap:" + a.ID + ":auto"},
+		})
+	}
+	kb := map[string]any{"inline_keyboard": rows}
 	var msg tgMessage
 	err := t.client.Call(ctx, "sendMessage", map[string]any{
 		"chat_id": t.chatID, "text": approvalText(t.Markup(), a), "parse_mode": "HTML", "reply_markup": kb,
@@ -832,6 +849,9 @@ func outcome(d Decision) string {
 	case policy.Allow:
 		if d.By == "auto" {
 			return "⚡ Allowed / Permitido (autônomo)"
+		}
+		if d.Publish {
+			return "🚀 Allowed, push and deploy included / Permitido, com push e deploy, via " + d.By
 		}
 		return "✅ Allowed / Permitido via " + d.By
 	case policy.Deny:
