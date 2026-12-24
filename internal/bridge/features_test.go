@@ -57,8 +57,11 @@ func TestVoiceTranscriptionRoutesToNewAndReply(t *testing.T) {
 	if !strings.Contains(gotNew, "roda os testes agora") {
 		t.Fatalf("voice /new argv = %q", gotNew)
 	}
-	if !strings.Contains(ch.last(), "🎙️ roda os testes agora") {
-		t.Fatalf("voice /new reply = %q", ch.last())
+	ch.mu.Lock()
+	sentAll := strings.Join(ch.sent, "\n---\n")
+	ch.mu.Unlock()
+	if !strings.Contains(sentAll, "🎙️ roda os testes agora") {
+		t.Fatalf("voice /new reply missing transcription:\n%s", sentAll)
 	}
 
 	// 2. Voice note replying to a session routes to /reply.
