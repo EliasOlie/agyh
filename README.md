@@ -232,16 +232,25 @@ Add your own patterns in the config: `"policy": {"safe": ["^make\\s+test(\\s|$)"
 | `/save <id> <project> [note]` · `/salvar` | Save a session into a project / Salvar sessão no projeto |
 | `/projects` · `/projetos` | Browse projects / Listar projetos |
 | `/new [claude\|agy\|codex] [@workspace] <prompt>` · `/novo` | Start a headless session / Iniciar tarefa em background (`claude -p`, `agy -p`, `codex exec`) |
+| `/reply <id> <prompt>` · `/responder` | Continue an existing session (or swipe-reply a session message on Telegram) / Continuar uma sessão |
+| `/running` · `/rodando` | Running background tasks and queued follow-ups / Tarefas em execução e fila |
+| `/tail [id]` · `/logs` | Live output of a running task / Saída ao vivo de uma tarefa |
+| `/cancel [id]` · `/cancelar` | Cancel a running task or drop a queued follow-up / Cancelar tarefa ou item da fila |
 | `/ws` | Workspaces `/new` may use |
-| `/pending` · `/pendentes` | Pending approvals / Aprovações pendentes |
+| `/pending` · `/pendentes` | Pending approvals and queued follow-ups / Aprovações pendentes e fila |
 | `/auto [off <id>]` | Autonomous sessions / Sessões em modo autônomo |
 | `/get <path>` · `/arquivo` | Send me a file from this machine / Receber um arquivo desta máquina |
-| *(a photo or file)* | Saved to the inbox; the next `/new` takes it along / Salvo na caixa de entrada; o próximo `/new` leva junto |
+| *(a photo or file)* | Saved to the inbox; the next `/new` or `/reply` takes it along (or put `/new`/`/reply` in the caption, or swipe-reply a session on Telegram) |
 | `/sync` · `/sincronizar` | Synchronize with cloud vault / Sincronizar com vault |
 | `/start` · `/ajuda` · `/help` | Interactive onboarding & command guide |
 | `s <id>` · `y` · `sim` · `allow` | Allow / Permitir comando |
 | `n <id>` · `nao` · `rejeitar` · `deny` | Deny / Rejeitar comando |
 | `a <id>` · `auto` · `sempre` | Allow whole session (autonomous mode) ⚡ |
+
+**Continuing sessions & long tasks:**
+- **Swipe-reply on Telegram:** replying directly to any session notification (including multipart messages — the `message_id → session` map is persisted in SQLite across bridge restarts) turns your message into `/reply <id> <text>`.
+- **No duplicate PC sessions:** before running `/reply`, the bridge checks whether that session is already active on your machine (`~/.claude/sessions/<pid>.json` for Claude Code; active process/transcript checks for `agy` and `codex`). When a Claude Code session is busy on your PC, the message is queued and handed straight to that running process on its next `Stop` hook instead of spawning a second copy.
+- **Long-running jobs:** `/new` and `/reply` run with a **3-hour** timeout, send progress heartbeats every **30 minutes**, warn **10 minutes** before timeout, and can be inspected with `/tail [id]` or stopped anytime with `/cancel [id]`.
 
 ### Files, both ways
 
