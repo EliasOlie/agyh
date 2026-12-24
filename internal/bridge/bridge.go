@@ -141,8 +141,13 @@ func New(o Options) *Bridge {
 }
 
 func (b *Bridge) AddChannel(c Channel) {
-	if tg, ok := c.(*Telegram); ok && b.store != nil {
-		tg.setStore(b.store)
+	if tg, ok := c.(*Telegram); ok {
+		if b.store != nil {
+			tg.setStore(b.store)
+		}
+		if b.cfg != nil {
+			tg.setFileTTLs(b.cfg.Files.ExportTTLDuration(), b.cfg.Files.AutoDeleteDuration())
+		}
 	}
 	b.mu.Lock()
 	b.channels = append(b.channels, c)
@@ -337,15 +342,24 @@ func (b *Bridge) handleNotify(w http.ResponseWriter, r *http.Request) {
 		if InQuietHours(b.cfg.Bridge.QuietHours, time.Now()) {
 			ctx = WithSilent(ctx)
 		}
-		b.Broadcast(ctx, func(m Markup) string {
+		b.BroadcastButtons(ctx, func(m Markup) (string, [][]InlineButton) {
 			text := in.Text
 			if tag := b.machineTag(); tag != "" {
-				text = tag + "\n" + text
+				text = tag + " · " + text
 			}
-			if in.Markdown {
-				return m.Markdown(text)
+			if !in.Markdown {
+				return m.Escape(text), nil
 			}
-			return m.Escape(text)
+			rendered, truncated := renderNotificationMarkdown(m, text)
+			var rows [][]InlineButton
+			if truncated {
+				if ref := extractSessionRefText(text); ref != "" {
+					rows = [][]InlineButton{{
+						{Text: "📝 Baixar .md", Data: "cmd:/export " + ref},
+					}}
+				}
+			}
+			return rendered, rows
 		})
 	}()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

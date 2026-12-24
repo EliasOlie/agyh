@@ -109,8 +109,9 @@ func (b *Bridge) exportCmd(ctx context.Context, m Markup, rest string) string {
 		return "Error: " + m.Escape(err.Error())
 	}
 	results := b.SendFiles(ctx, FileRequest{
-		Paths:   []string{path},
-		Caption: fmt.Sprintf("📝 %s (%s) · %d messages", model.Truncate(full.Title, 80), sess.ShortID(), len(msgs)),
+		Paths:     []string{path},
+		Caption:   fmt.Sprintf("📝 %s (%s) · %d messages", model.Truncate(full.Title, 80), sess.ShortID(), len(msgs)),
+		Ephemeral: true,
 	})
 	if len(results) > 0 && results[0].Error != "" {
 		return "Error sending export: " + m.Escape(results[0].Error)
@@ -136,4 +137,33 @@ func (b *Bridge) machinesCmd(ctx context.Context, m Markup) string {
 		}
 	}
 	return sb.String()
+}
+
+// FileCleaner is an optional Channel extension that can bulk-delete bot file
+// messages sent within the platform's deletion window (48h on Telegram).
+type FileCleaner interface {
+	CleanFiles(ctx context.Context) (deleted, failed int)
+}
+
+func (b *Bridge) cleanCmd(ctx context.Context, _ Markup) string {
+	totalDel, totalFail := 0, 0
+	found := false
+	for _, c := range b.Channels() {
+		if fc, ok := c.(FileCleaner); ok {
+			found = true
+			d, f := fc.CleanFiles(ctx)
+			totalDel += d
+			totalFail += f
+		}
+	}
+	if !found {
+		return "No connected channel supports file cleanup."
+	}
+	if totalDel == 0 && totalFail == 0 {
+		return "✨ Nenhum arquivo recente (< 48h) para apagar no chat."
+	}
+	if totalFail > 0 {
+		return fmt.Sprintf("🧹 %d arquivo(s) apagado(s) do chat (%d não puderam ser removidos — limite de 48h ou já apagados).", totalDel, totalFail)
+	}
+	return fmt.Sprintf("🧹 %d arquivo(s) apagado(s) do chat.", totalDel)
 }

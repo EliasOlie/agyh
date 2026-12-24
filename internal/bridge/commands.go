@@ -83,6 +83,8 @@ func init() {
 			args: "[days]", help: "daily/weekly session summary / resumo de sessões", run: cmdDigest},
 		{names: []string{"export", "exportar"},
 			args: "<id>", help: "export a session as Markdown / exportar sessão em .md", run: cmdExport},
+		{names: []string{"clean", "limpar"},
+			help: "delete recent bot files from chat (<48h) / apagar arquivos recentes do chat", run: cmdClean},
 		{names: []string{"machines", "maquinas"}, aliases: []string{"máquinas", "machine"},
 			help: "this machine and vault snapshots / máquinas conhecidas", run: cmdMachines},
 		{names: []string{"help", "ajuda"},
@@ -168,6 +170,9 @@ func cmdDigest(ctx context.Context, b *Bridge, m Markup, rest string) string {
 }
 func cmdExport(ctx context.Context, b *Bridge, m Markup, rest string) string {
 	return b.exportCmd(ctx, m, rest)
+}
+func cmdClean(ctx context.Context, b *Bridge, m Markup, _ string) string {
+	return b.cleanCmd(ctx, m)
 }
 func cmdMachines(ctx context.Context, b *Bridge, m Markup, _ string) string {
 	return b.machinesCmd(ctx, m)

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/EliasOlie/agyh/internal/chatfmt"
 	"github.com/EliasOlie/agyh/internal/model"
 )
 
@@ -251,18 +252,26 @@ func (b *Bridge) newSession(ctx context.Context, m Markup, rest string) string {
 		StartedAt: time.Now(),
 	}, argv, false, func(out string, err error, runCtx context.Context, took, timeout time.Duration) {
 		b.Broadcast(context.Background(), func(m Markup) string {
-			status := "✅ " + m.Bold(agent) + " finished"
+			status := "✅ " + agentEmoji(agent) + " " + m.Bold(agent)
 			if err != nil {
 				switch {
 				case errors.Is(runCtx.Err(), context.Canceled):
-					status = "🛑 " + m.Bold(agent) + " cancelled"
+					status = "🛑 " + agentEmoji(agent) + " " + m.Bold(agent) + " cancelada"
 				case errors.Is(runCtx.Err(), context.DeadlineExceeded):
-					status = fmt.Sprintf("⏱️ %s encerrada após limite de %s", m.Bold(agent), formatDurationShort(timeout))
+					status = fmt.Sprintf("⏱️ %s %s encerrada (%s)", agentEmoji(agent), m.Bold(agent), formatDurationShort(timeout))
 				default:
-					status = "❌ " + m.Bold(agent) + " failed: " + m.Escape(err.Error())
+					status = "❌ " + agentEmoji(agent) + " " + m.Bold(agent) + " falhou: " + m.Escape(err.Error())
 				}
 			}
-			return fmt.Sprintf("%s in %s (%s)\n\n%s", status, m.Escape(shortWS(dir)), took, m.Markdown(tail(out, 3000)))
+			header := fmt.Sprintf("%s · %s · %s", status, m.Code(shortFolder(dir)), took)
+			if tag := b.machineTag(); tag != "" {
+				header = tag + " · " + header
+			}
+			body, _ := renderCollapsibleBody(m, out, 800, 3400)
+			if body == "" {
+				return header
+			}
+			return header + "\n\n" + body
 		})
 	})
 	with := ""
@@ -335,17 +344,17 @@ func (b *Bridge) replySession(ctx context.Context, m Markup, rest string) string
 		Title:     sess.Title,
 		StartedAt: time.Now(),
 	}, argv, true, func(out string, err error, runCtx context.Context, took, timeout time.Duration) {
-		b.Broadcast(context.Background(), func(m Markup) string {
-			header := fmt.Sprintf("✅ %s %s · %s · %s", badge, m.Bold(sess.Agent), m.Code(shortWS(dir)), took)
+		b.BroadcastButtons(context.Background(), func(m Markup) (string, [][]InlineButton) {
+			header := fmt.Sprintf("✅ %s %s · %s · %s", badge, m.Bold(sess.Agent), m.Code(shortFolder(dir)), took)
 			if err != nil {
 				switch {
 				case errors.Is(runCtx.Err(), context.Canceled):
-					header = fmt.Sprintf("🛑 %s %s cancelada · %s · %s", badge, m.Bold(sess.Agent), m.Code(shortWS(dir)), took)
+					header = fmt.Sprintf("🛑 %s %s cancelada · %s · %s", badge, m.Bold(sess.Agent), m.Code(shortFolder(dir)), took)
 				case errors.Is(runCtx.Err(), context.DeadlineExceeded):
 					header = fmt.Sprintf("⏱️ %s %s encerrada após limite de %s · %s · %s",
-						badge, m.Bold(sess.Agent), formatDurationShort(timeout), m.Code(shortWS(dir)), took)
+						badge, m.Bold(sess.Agent), formatDurationShort(timeout), m.Code(shortFolder(dir)), took)
 				default:
-					header = fmt.Sprintf("❌ %s %s falhou · %s · %s\n%s", badge, m.Bold(sess.Agent), m.Code(shortWS(dir)), took, m.Escape(err.Error()))
+					header = fmt.Sprintf("❌ %s %s falhou · %s · %s\n%s", badge, m.Bold(sess.Agent), m.Code(shortFolder(dir)), took, m.Escape(err.Error()))
 				}
 			}
 			if tag := b.machineTag(); tag != "" {
@@ -354,13 +363,20 @@ func (b *Bridge) replySession(ctx context.Context, m Markup, rest string) string
 			var sb strings.Builder
 			sb.WriteString(header)
 			if sess.Title != "" {
-				sb.WriteString("\n" + m.Escape(model.Truncate(sess.Title, 100)))
+				sb.WriteString(" · " + m.Escape(model.Truncate(sess.Title, 70)))
 			}
-			if body := tail(out, 3200); body != "" {
-				sb.WriteString("\n\n" + m.Markdown(body))
+			body, truncated := renderCollapsibleBody(m, out, 800, 3300)
+			if body != "" {
+				sb.WriteString("\n\n" + body)
 			}
-			sb.WriteString("\n\n────────────────────\n↩️ Responda para continuar · " + m.Code("agyh resume "+shortID))
-			return sb.String()
+			sb.WriteString("\n\n↩️ " + m.Code("agyh resume "+shortID))
+			var rows [][]InlineButton
+			if truncated {
+				rows = [][]InlineButton{{
+					{Text: "📝 Baixar .md", Data: "cmd:/export " + shortID},
+				}}
+			}
+			return sb.String(), rows
 		})
 	})
 	msg := fmt.Sprintf("↩️ Enviado para %s %s (%s) em %s%s…",
@@ -572,4 +588,50 @@ func expandRunner(tmpl []string, prompt string) []string {
 		argv[i] = strings.ReplaceAll(a, "{prompt}", prompt)
 	}
 	return argv
+}
+
+func shortFolder(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "no workspace"
+	}
+	base := filepath.Base(p)
+	if base == "" || base == "." || base == "/" {
+		return shortWS(p)
+	}
+	return base
+}
+
+func renderCollapsibleBody(m Markup, raw string, visibleLimit, maxTotal int) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	if _, isTG := m.(tgMarkup); isTG {
+		return chatfmt.TelegramCollapsible(raw, visibleLimit, maxTotal)
+	}
+	truncated := len(raw) > maxTotal
+	if truncated {
+		raw = model.Truncate(raw, maxTotal)
+	}
+	return m.Markdown(raw), truncated
+}
+
+// renderNotificationMarkdown renders a Stop notification cleanly: keeps the
+// header and resume footer outside the collapsible blockquote on Telegram.
+func renderNotificationMarkdown(m Markup, md string) (string, bool) {
+	if _, isTG := m.(tgMarkup); !isTG {
+		return m.Markdown(md), false
+	}
+	footer := ""
+	body := md
+	if idx := strings.LastIndex(body, "\n\n↩️ "); idx > 0 {
+		footer = body[idx+2:]
+		body = body[:idx]
+	}
+	rendered, truncated := chatfmt.TelegramCollapsible(body, 850, 3400)
+	if footer != "" {
+		rendered += "\n\n" + chatfmt.Telegram(footer)
+	}
+	return rendered, truncated
 }

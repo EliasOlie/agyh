@@ -244,7 +244,8 @@ Add your own patterns in the config: `"policy": {"safe": ["^make\\s+test(\\s|$)"
 | `/sync` · `/sincronizar` | Synchronize with cloud vault / Sincronizar com vault |
 | `/schedules [run <name>]` · `/agendamentos` | List or run scheduled cron tasks / Tarefas agendadas |
 | `/digest [days]` · `/resumo` | Daily or weekly activity summary by project / Resumo de sessões |
-| `/export <id>` · `/exportar` | Export a session as Markdown and send to phone / Exportar sessão em `.md` |
+| `/export <id>` · `/exportar` | Export a session as Markdown and send to phone (auto-deletes in 6h) / Exportar sessão em `.md` |
+| `/clean` · `/limpar` | Delete recent bot files from chat (<48h) / Apagar arquivos recentes enviados pelo bot |
 | `/machines` · `/maquinas` | Show this machine and Cloud Vault snapshots / Máquinas conhecidas |
 | *(a voice note / audio)* | Auto-transcribed via `transcribe` config (Groq/OpenAI/Gemini/command) and routed to `/new` or `/reply` |
 | `/start` · `/ajuda` · `/help` | Interactive onboarding & command guide |

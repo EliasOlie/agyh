@@ -129,3 +129,35 @@ func TestSplitTextReopensCodeBlocks(t *testing.T) {
 		t.Fatalf("last part: %q", parts[len(parts)-1])
 	}
 }
+
+func TestTelegramWideTableAsBullets(t *testing.T) {
+	md := "| Comando | Descrição | Atalho |\n|---|---|---|\n| /running | Tarefas em execução | /rodando |\n| /cancel | Cancelar tarefa | /parar |"
+	got := Telegram(md)
+	if strings.Contains(got, "<pre>") {
+		t.Fatalf("wide table should render as bullets, not <pre>:\n%s", got)
+	}
+	for _, want := range []string{"• <b>Comando:</b> /running · <b>Descrição:</b> Tarefas em execução · <b>Atalho:</b> /rodando", "• <b>Comando:</b> /cancel"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+}
+
+func TestTelegramCollapsible(t *testing.T) {
+	short, trunc := TelegramCollapsible("Resumo curto.", 800, 3500)
+	if trunc || strings.Contains(short, "expandable") {
+		t.Fatalf("short message should not collapse: trunc=%v html=%q", trunc, short)
+	}
+
+	long := "## Resumo\n\nPrimeira parte bem clara.\n\n" + strings.Repeat("Parágrafo detalhado com explicação longa sobre o código.\n\n", 30)
+	got, trunc := TelegramCollapsible(long, 200, 1200)
+	if !trunc {
+		t.Fatal("expected truncation beyond maxTotal")
+	}
+	if !strings.Contains(got, "<b>Resumo</b>") || !strings.Contains(got, "<blockquote expandable>") || !strings.HasSuffix(got, "</blockquote>") {
+		t.Fatalf("unexpected collapsible output:\n%s", got)
+	}
+	if len(tagsOpenAfter(nil, got)) != 0 {
+		t.Fatalf("unclosed HTML tags:\n%s", got)
+	}
+}

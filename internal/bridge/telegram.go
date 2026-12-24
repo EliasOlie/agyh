@@ -212,6 +212,61 @@ func (c *TelegramClient) Upload(ctx context.Context, method string, fields map[s
 	return nil
 }
 
+// UploadResult uploads a file like Upload and decodes Telegram's JSON result into out.
+func (c *TelegramClient) UploadResult(ctx context.Context, method string, fields map[string]string, field, name, path string, out any) error {
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	go func() {
+		err := func() error {
+			for k, v := range fields {
+				if err := mw.WriteField(k, v); err != nil {
+					return err
+				}
+			}
+			part, err := mw.CreateFormFile(field, name)
+			if err != nil {
+				return err
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			if _, err := io.Copy(part, f); err != nil {
+				return err
+			}
+			return mw.Close()
+		}()
+		pw.CloseWithError(err)
+	}()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/bot"+c.Token+"/"+method, pr)
+	if err != nil {
+		pr.Close()
+		return fmt.Errorf("telegram %s: bad request", method)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := c.transfers().Do(req)
+	if err != nil {
+		pr.Close()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("telegram %s: upload failed", method)
+	}
+	defer resp.Body.Close()
+	var r tgResponse
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		return fmt.Errorf("telegram %s: bad response (HTTP %d)", method, resp.StatusCode)
+	}
+	if !r.OK {
+		return fmt.Errorf("telegram %s: %s", method, r.Description)
+	}
+	if out != nil && len(r.Result) > 0 {
+		return json.Unmarshal(r.Result, out)
+	}
+	return nil
+}
+
 // transfers is an HTTP client for big files: no overall timeout (the
 // caller's context bounds it), unlike the 70 s one for API calls.
 func (c *TelegramClient) transfers() *http.Client {
@@ -268,6 +323,10 @@ func (c *TelegramClient) FirstChat(ctx context.Context) (chatID int64, from TgUs
 type msgSessionStore interface {
 	SaveTelegramMsgSession(ctx context.Context, msgID int64, ref string) error
 	LookupTelegramMsgSession(ctx context.Context, msgID int64) (string, bool)
+	RecordTelegramSentFile(ctx context.Context, msgID int64, kind string, sentAt, deleteAt time.Time) error
+	DueTelegramDeletes(ctx context.Context, now time.Time) ([]int64, error)
+	RecentTelegramSentFiles(ctx context.Context, since time.Time) ([]int64, error)
+	DeleteTelegramSentFileRecord(ctx context.Context, msgID int64) error
 }
 
 // Telegram is the Telegram channel. It only talks to one chat id: messages
@@ -280,10 +339,19 @@ type Telegram struct {
 	msgStore    msgSessionStore
 	msgSessions map[int64]string
 	msgOrder    []int64
+	exportTTL   time.Duration
+	fileTTL     time.Duration
 }
 
 func NewTelegram(client *TelegramClient, chatID int64) *Telegram {
-	return &Telegram{client: client, chatID: chatID}
+	return &Telegram{client: client, chatID: chatID, exportTTL: 6 * time.Hour}
+}
+
+func (t *Telegram) setFileTTLs(exportTTL, fileTTL time.Duration) {
+	t.msgMu.Lock()
+	t.exportTTL = exportTTL
+	t.fileTTL = fileTTL
+	t.msgMu.Unlock()
 }
 
 func (t *Telegram) setStore(s msgSessionStore) {
@@ -372,6 +440,7 @@ func (t *Telegram) Run(ctx context.Context, b *Bridge) error {
 	if err := t.client.Call(ctx, "setMyCommands", map[string]any{"commands": cmds}, nil); err != nil {
 		b.log.Warn("telegram setMyCommands failed", "err", err)
 	}
+	go t.runFileCleaner(ctx, b)
 	var offset int64
 	backoff := time.Second
 	for {
@@ -429,7 +498,13 @@ func (t *Telegram) handle(ctx context.Context, b *Bridge, u TgUpdate) {
 			return
 		}
 		text := ""
-		if cmd, ok := strings.CutPrefix(cb.Data, "cmd:"); ok && strings.HasPrefix(cmd, "/") {
+		if cb.Data == "del:this" {
+			if err := t.deleteMessage(ctx, cb.Message.MessageID); err != nil {
+				text = "Não foi possível apagar (limite de 48h do Telegram)"
+			} else {
+				text = "🗑️ Apagado"
+			}
+		} else if cmd, ok := strings.CutPrefix(cb.Data, "cmd:"); ok && strings.HasPrefix(cmd, "/") {
 			go b.HandleText(context.Background(), t, cmd)
 			text = cmd
 		} else if id, action, ok := parseCallback(cb.Data); ok {
@@ -467,14 +542,131 @@ func (t *Telegram) receive(b *Bridge, msg *tgMessage, f *tgFile) {
 // MaxFileBytes is the Bot API upload limit.
 func (t *Telegram) MaxFileBytes() int64 { return 50 << 20 }
 
-// SendFile sends any file as a document, so photos keep their quality.
+// SendFile sends any file as a document with an inline "🗑️ Apagar" button
+// and records its message_id for optional TTL auto-deletion and /clean.
 func (t *Telegram) SendFile(ctx context.Context, f OutFile) error {
-	fields := map[string]string{"chat_id": strconv.FormatInt(t.chatID, 10)}
+	kb, _ := json.Marshal(map[string]any{
+		"inline_keyboard": [][]map[string]string{{
+			{"text": "🗑️ Apagar", "callback_data": "del:this"},
+		}},
+	})
+	fields := map[string]string{
+		"chat_id":      strconv.FormatInt(t.chatID, 10),
+		"reply_markup": string(kb),
+	}
 	if c := strings.TrimSpace(f.Caption); c != "" {
 		fields["caption"] = html.EscapeString(model.Truncate(c, 1000))
 		fields["parse_mode"] = "HTML"
 	}
-	return t.withRetry(ctx, func() error { return t.client.Upload(ctx, "sendDocument", fields, "document", f.Name, f.Path) })
+	var sent tgMessage
+	err := t.withRetry(ctx, func() error {
+		return t.client.UploadResult(ctx, "sendDocument", fields, "document", f.Name, f.Path, &sent)
+	})
+	if err != nil {
+		return err
+	}
+	if sent.MessageID != 0 {
+		t.recordSentFile(sent.MessageID, f.Ephemeral)
+	}
+	return nil
+}
+
+func (t *Telegram) recordSentFile(msgID int64, ephemeral bool) {
+	t.msgMu.RLock()
+	st := t.msgStore
+	expTTL := t.exportTTL
+	fileTTL := t.fileTTL
+	t.msgMu.RUnlock()
+	if st == nil {
+		return
+	}
+	now := time.Now()
+	kind := "file"
+	var deleteAt time.Time
+	if ephemeral {
+		kind = "export"
+		if expTTL > 0 {
+			deleteAt = now.Add(expTTL)
+		}
+	} else if fileTTL > 0 {
+		deleteAt = now.Add(fileTTL)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = st.RecordTelegramSentFile(ctx, msgID, kind, now, deleteAt)
+	cancel()
+}
+
+func (t *Telegram) deleteMessage(ctx context.Context, msgID int64) error {
+	if msgID == 0 {
+		return nil
+	}
+	err := t.client.Call(ctx, "deleteMessage", map[string]any{
+		"chat_id":    t.chatID,
+		"message_id": msgID,
+	}, nil)
+	t.msgMu.RLock()
+	st := t.msgStore
+	t.msgMu.RUnlock()
+	if st != nil {
+		dctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = st.DeleteTelegramSentFileRecord(dctx, msgID)
+		cancel()
+	}
+	return err
+}
+
+func (t *Telegram) runFileCleaner(ctx context.Context, b *Bridge) {
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			t.cleanDueFiles(ctx, b, now)
+		}
+	}
+}
+
+func (t *Telegram) cleanDueFiles(ctx context.Context, b *Bridge, now time.Time) {
+	t.msgMu.RLock()
+	st := t.msgStore
+	t.msgMu.RUnlock()
+	if st == nil {
+		return
+	}
+	ids, err := st.DueTelegramDeletes(ctx, now)
+	if err != nil {
+		return
+	}
+	for _, id := range ids {
+		if err := t.deleteMessage(ctx, id); err != nil && b != nil {
+			b.log.Debug("auto-delete telegram file failed", "msg_id", id, "err", err)
+		}
+	}
+}
+
+// CleanFiles deletes all tracked bot file messages sent within Telegram's 48h window.
+func (t *Telegram) CleanFiles(ctx context.Context) (deleted, failed int) {
+	t.msgMu.RLock()
+	st := t.msgStore
+	t.msgMu.RUnlock()
+	if st == nil {
+		return 0, 0
+	}
+	since := time.Now().Add(-47*time.Hour - 30*time.Minute)
+	ids, err := st.RecentTelegramSentFiles(ctx, since)
+	if err != nil {
+		return 0, 0
+	}
+	for _, id := range ids {
+		if err := t.deleteMessage(ctx, id); err != nil {
+			failed++
+		} else {
+			deleted++
+		}
+	}
+	return deleted, failed
 }
 
 var resumeRefRe = regexp.MustCompile(`agyh resume ([a-zA-Z0-9_-]+)`)
