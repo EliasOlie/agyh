@@ -440,8 +440,13 @@ func (b *Bridge) textApproval(ctx context.Context, origin, text string) (string,
 		return "", false
 	}
 	var v policy.Verdict
-	auto := false
+	auto, publish := false, false
 	switch f[0] {
+	case "publicar", "publish":
+		if len(f) != 2 || !validID.MatchString(f[1]) { // the id is required: this one goes to production
+			return "", false
+		}
+		v, publish = policy.Allow, true
 	case "y", "yes", "s", "sim", "ok", "permitir", "aprovar", "liberar", "allow":
 		v = policy.Allow
 	case "n", "no", "não", "nao", "negar", "rejeitar", "bloquear", "deny":
@@ -463,7 +468,7 @@ func (b *Bridge) textApproval(ctx context.Context, origin, text string) (string,
 	default:
 		return "More than one approval is pending: reply with the id, e.g. y " + pending[0].ID, true
 	}
-	d := b.Decide(ctx, id, Decision{Verdict: v, Reason: "answered on " + origin, By: origin}, auto)
+	d := b.Decide(ctx, id, Decision{Verdict: v, Reason: "answered on " + origin, By: origin, Publish: publish}, auto)
 	if d.By == "bridge" {
 		return "Approval " + id + " not found (already decided or expired).", true
 	}

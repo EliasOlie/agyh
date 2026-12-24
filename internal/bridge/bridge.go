@@ -487,6 +487,9 @@ func (b *Bridge) handlePopFollowup(w http.ResponseWriter, r *http.Request) {
 // With auto=true the whole session switches to autonomous mode.
 // It returns the effective decision, which may be an earlier one.
 func (b *Bridge) Decide(ctx context.Context, id string, d Decision, auto bool) Decision {
+	if d.Publish && !b.approvals.isHubTask(id) {
+		d.Publish = false // means nothing for any other request
+	}
 	ap, won := b.approvals.Resolve(id, d)
 	if ap == nil {
 		return Decision{Verdict: policy.Ask, Reason: "approval not found or already decided", By: "bridge"}

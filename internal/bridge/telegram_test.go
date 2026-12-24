@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EliasOlie/agyh/internal/hook"
 	"github.com/EliasOlie/agyh/internal/policy"
 )
 
@@ -212,5 +213,27 @@ func TestTelegramFallsBackToPlainText(t *testing.T) {
 	}
 	if len(got) != 2 || got[1]["text"] != "feito & pronto" {
 		t.Fatalf("fallback: %v", got)
+	}
+}
+
+func TestTelegramPublishButtonOnlyOnHubTasks(t *testing.T) {
+	b, _, _, _ := newBridge(t, 5)
+	tg, ft := newTelegramTest(t, "TOKEN")
+	b.AddChannel(tg)
+	ctx := context.Background()
+	task := b.approvals.Create("aaaaaa", hook.Request{Agent: "mumu", Tool: hubTaskTool, Summary: "deploy the site"})
+	text := b.approvals.Create("bbbbbb", hook.Request{Agent: "mumu", Tool: hubTool, Summary: "send a price"})
+	for _, ap := range []*Approval{task, text} {
+		if err := tg.PromptApproval(ctx, ap); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, second := mustJSON(ft.calls["sendMessage"][0]["reply_markup"]), mustJSON(ft.calls["sendMessage"][1]["reply_markup"])
+	if !strings.Contains(first, "ap:aaaaaa:publish") || strings.Contains(first, ":auto") || strings.Contains(second, "publish") || strings.Contains(second, ":auto") {
+		t.Fatalf("buttons: %s / %s", first, second)
+	}
+	tg.handle(ctx, b, TgUpdate{Callback: &tgCallback{ID: "x", Data: "ap:aaaaaa:publish", Message: &tgMessage{Chat: tgChat{ID: tg.chatID}}}})
+	if d := task.Decision(); d.Verdict != policy.Allow || !d.Publish {
+		t.Fatalf("decision = %+v", d)
 	}
 }

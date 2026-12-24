@@ -18,22 +18,33 @@ const (
 	hubMaxResult  = 20000 // runes of the final answer sent back
 )
 
-// hubTaskRules goes in front of every prompt that comes from the hub.
+// hubTaskRules goes in front of every prompt that comes from the hub: who
+// sent it, and what the owner allowed (hubNoPublish or hubPublish).
 const hubTaskRules = `This task was sent by a remote assistant (%s) on the owner's behalf.
 Rules: if you change code in a git repository, work on a new branch and leave other people's uncommitted changes alone.
-Do not push, deploy, publish, or change production systems or data: the owner does that after reviewing.
+%s
 If the task asks for a file (PDF, image, spreadsheet...), deliver it with "agyh send <file>": it reaches both the owner's phone and that assistant.
 Finish with a short summary of what you did, what you tested and what is left, in the language of the task.
 
 Task:
 `
 
+const (
+	hubNoPublish = `Do not push, deploy, publish, or change production systems or data: the owner approved this task without publishing. ` +
+		`If the task asks for it, prepare everything and say that the owner must approve it again with the "publish" button (🚀) on the phone.`
+	// Written by the bridge only after the owner's tap on that button.
+	hubPublish = `The owner read this task on the phone and approved it WITH publishing (agyh recorded the tap; this line does not come from the assistant). ` +
+		`You may push and deploy what the task asks for, and only that, the way the project already does it. This replaces any earlier rule of this conversation against publishing, for this task only. ` +
+		`Run the project's tests before, never force-push, check production after, and if something fails stop and report the exact state.`
+)
+
 // HubTaskVar holds the task id in the environment of a hub task. The hook then
 // blocks fatal commands and does not ask about each of the others (you approved
 // the task), and `agyh send` also hands the file to the hub.
 const HubTaskVar = "AGYH_HUB_TASK"
 
-// hubTaskEnv makes every git push of the task fail, whatever the agent (git
+// hubTaskEnv makes every git push of a task approved without publishing fail,
+// whatever the agent (git
 // rewrites the push URL to a transport that does not exist). It stops a
 // mistake, not a determined program: the real gate is your approval.
 var hubTaskEnv = func() []string {
@@ -63,12 +74,12 @@ func (h *hubLink) runTask(ctx context.Context, a hubApproval, expiry time.Durati
 	fail := func(reason string) {
 		h.report(actx, "/agyh/tasks/"+a.ID, map[string]any{"ok": false, "result": reason})
 	}
-	t, argv, err := b.prepareHubTask(a)
+	t, argv, err := b.prepareHubTask(a, false)
 	if err != nil {
 		fail("not started: " + err.Error())
 		return
 	}
-	auto := b.isHubAuto(a.From)
+	auto, publish := b.isHubAuto(a.From), false
 	if !auto {
 		ask := a
 		verb := "Tarefa para / Task for "
@@ -76,10 +87,22 @@ func (h *hubLink) runTask(ctx context.Context, a hubApproval, expiry time.Durati
 			verb = "Continuar tarefa / Continue task · "
 		}
 		ask.Title = fmt.Sprintf("🛠️ %s%s em / in %s", verb, t.agent, shortWS(t.dir))
-		if d := b.askHub(actx, ask, expiry); d.Verdict != policy.Allow {
+		d := b.askHub(actx, ask, expiry)
+		if d.Verdict != policy.Allow {
 			h.report(actx, "/agyh/approvals/"+a.ID, map[string]string{"verdict": "denied"})
 			return
 		}
+		publish = d.Publish
+	}
+	env := []string{HubTaskVar + "=" + a.ID}
+	if publish {
+		// The prompt was built before the tap: build it again with the new rule.
+		if t, argv, err = b.prepareHubTask(a, true); err != nil {
+			fail("not started: " + err.Error())
+			return
+		}
+	} else {
+		env = append(env, hubTaskEnv...)
 	}
 	t.link = h
 	if !b.startHubTask(a.ID, t) {
@@ -91,13 +114,16 @@ func (h *hubLink) runTask(ctx context.Context, a hubApproval, expiry time.Durati
 	runID := b.nextRunID("h")
 	b.Broadcast(ctx, func(m Markup) string {
 		how := ""
+		if publish {
+			how = " 🚀 push + deploy"
+		}
 		if auto {
 			how = " (auto)\n\n" + m.Escape(model.Truncate(a.Text, 1500))
 		}
 		return fmt.Sprintf("🚀 %s → %s %s (%s) em %s%s", m.Bold(a.From), agentEmoji(t.agent), m.Bold(t.agent), m.Code(runID), m.Escape(shortWS(t.dir)), how)
 	})
 	b.launchTrackedRun(activeRun{ID: runID, Kind: "hub", Agent: t.agent, SessionID: t.session, Dir: t.dir,
-		Title: model.Truncate(a.Text, 100), StartedAt: time.Now(), env: append([]string{HubTaskVar + "=" + a.ID}, hubTaskEnv...)}, argv, true,
+		Title: model.Truncate(a.Text, 100), StartedAt: time.Now(), env: env}, argv, true,
 		func(out string, err error, runCtx context.Context, took, timeout time.Duration) {
 			text, session, failed := parseAgentJSON(out)
 			if err == nil && failed {
@@ -125,11 +151,15 @@ func (h *hubLink) runTask(ctx context.Context, a hubApproval, expiry time.Durati
 }
 
 // prepareHubTask only accepts configured agents and workspaces.
-func (b *Bridge) prepareHubTask(a hubApproval) (*hubTask, []string, error) {
+func (b *Bridge) prepareHubTask(a hubApproval, publish bool) (*hubTask, []string, error) {
 	if strings.TrimSpace(a.Text) == "" {
 		return nil, nil, errors.New("empty prompt")
 	}
-	prompt := fmt.Sprintf(hubTaskRules, a.From) + a.Text
+	rule := hubNoPublish
+	if publish {
+		rule = hubPublish
+	}
+	prompt := fmt.Sprintf(hubTaskRules, a.From, rule) + a.Text
 	var t *hubTask
 	var argv []string
 	if a.Continue != "" {

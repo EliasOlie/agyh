@@ -44,6 +44,7 @@ const (
 	hubMaxText    = 3500 // UTF-16 units: must fit in one Telegram message (4096), never cut
 	hubMaxPending = 5
 	hubTool       = "hub approval"
+	hubTaskTool   = "hub task"
 )
 
 type hubApproval struct {
@@ -229,13 +230,20 @@ func (h *hubLink) report(ctx context.Context, path string, in any) {
 	}
 }
 
+// fromHub: the request came from the hub, not from an agent on this machine.
+func fromHub(a *Approval) bool { return a.Req.Tool == hubTool || a.Req.Tool == hubTaskTool }
+
 func (b *Bridge) askHub(ctx context.Context, a hubApproval, expiry time.Duration) Decision {
 	text := strings.TrimSpace(a.Title + "\n\n" + a.Text)
 	if len(utf16.Encode([]rune(text+a.From))) > hubMaxText {
 		return Decision{Verdict: policy.Deny, Reason: "text too long to show in full", By: "bridge"}
 	}
+	tool := hubTool
+	if a.Kind == "task" {
+		tool = hubTaskTool
+	}
 	// No SessionID: autonomous mode never applies to hub requests.
-	d, _ := b.ask(ctx, a.ID, hook.Request{Agent: a.From, Tool: hubTool, Summary: text}, expiry)
+	d, _ := b.ask(ctx, a.ID, hook.Request{Agent: a.From, Tool: tool, Summary: text}, expiry)
 	return d
 }
 
