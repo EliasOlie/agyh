@@ -78,6 +78,7 @@ type Bridge struct {
 
 	// Live session detection, active background runs, and follow-up queue.
 	liveSession   func(agent, sessionID string) (LiveSession, bool)
+	transcriber   Transcriber
 	runTimeout    time.Duration
 	runWarnBefore time.Duration
 	runHeartbeat  time.Duration
@@ -130,6 +131,7 @@ func New(o Options) *Bridge {
 		b.homes = agentkit.All
 	}
 	b.liveSession = findLiveSession
+	b.transcriber = newDefaultTranscriber(o.Config.Transcribe)
 	b.runTimeout = 3 * time.Hour
 	b.runWarnBefore = 10 * time.Minute
 	b.runHeartbeat = 30 * time.Minute
@@ -176,6 +178,9 @@ func (b *Bridge) Serve(ctx context.Context) error {
 	}
 	if b.cfg.Sync.AutoSyncEnabled() {
 		go b.runAutoSync(ctx)
+	}
+	if len(b.cfg.Schedules) > 0 {
+		go b.runScheduler(ctx)
 	}
 	b.log.Info("bridge listening", "addr", b.cfg.Bridge.Addr, "channels", len(b.Channels()))
 	select {
@@ -329,11 +334,18 @@ func (b *Bridge) handleNotify(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
+		if InQuietHours(b.cfg.Bridge.QuietHours, time.Now()) {
+			ctx = WithSilent(ctx)
+		}
 		b.Broadcast(ctx, func(m Markup) string {
-			if in.Markdown {
-				return m.Markdown(in.Text)
+			text := in.Text
+			if tag := b.machineTag(); tag != "" {
+				text = tag + "\n" + text
 			}
-			return m.Escape(in.Text)
+			if in.Markdown {
+				return m.Markdown(text)
+			}
+			return m.Escape(text)
 		})
 	}()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -455,6 +467,23 @@ func (b *Bridge) Decide(ctx context.Context, id string, d Decision, auto bool) D
 func (b *Bridge) Broadcast(ctx context.Context, render func(Markup) string) {
 	for _, c := range b.Channels() {
 		if err := c.Send(ctx, render(c.Markup())); err != nil {
+			b.log.Warn("send failed", "channel", c.Name(), "err", err)
+		}
+	}
+}
+
+// BroadcastButtons sends a message with optional inline action buttons to
+// channels that support them (falling back to plain Send on other channels).
+func (b *Bridge) BroadcastButtons(ctx context.Context, render func(Markup) (string, [][]InlineButton)) {
+	for _, c := range b.Channels() {
+		text, rows := render(c.Markup())
+		var err error
+		if bs, ok := c.(ButtonSender); ok && len(rows) > 0 {
+			err = bs.SendButtons(ctx, text, rows)
+		} else {
+			err = c.Send(ctx, text)
+		}
+		if err != nil {
 			b.log.Warn("send failed", "channel", c.Name(), "err", err)
 		}
 	}

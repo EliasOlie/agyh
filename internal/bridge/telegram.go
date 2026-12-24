@@ -409,6 +409,8 @@ func (t *Telegram) handle(ctx context.Context, b *Bridge, u TgUpdate) {
 				cap := strings.TrimSpace(u.Message.Caption)
 				if cap != "" && !strings.HasPrefix(cap, "/") {
 					u.Message.Caption = "/reply " + ref + " " + cap
+				} else if cap == "" && isAudioFile(f.FileName, f.MimeType) {
+					u.Message.Caption = "/reply " + ref
 				}
 			}
 			t.receive(b, u.Message, f)
@@ -426,9 +428,11 @@ func (t *Telegram) handle(ctx context.Context, b *Bridge, u TgUpdate) {
 		if cb.Message == nil || cb.Message.Chat.ID != t.chatID {
 			return
 		}
-		id, action, ok := parseCallback(cb.Data)
 		text := ""
-		if ok {
+		if cmd, ok := strings.CutPrefix(cb.Data, "cmd:"); ok && strings.HasPrefix(cmd, "/") {
+			go b.HandleText(context.Background(), t, cmd)
+			text = cmd
+		} else if id, action, ok := parseCallback(cb.Data); ok {
 			v, auto := policy.Deny, false
 			switch action {
 			case "allow":
@@ -513,13 +517,49 @@ func parseCallback(data string) (id, action string, ok bool) {
 // its own. If Telegram still refuses the markup, the part goes as plain text
 // rather than not at all.
 func (t *Telegram) Send(ctx context.Context, text string) error {
+	return t.SendButtons(ctx, text, nil)
+}
+
+// SendButtons splits long text into Telegram-sized messages and attaches
+// optional inline keyboard buttons to the final part.
+func (t *Telegram) SendButtons(ctx context.Context, text string, rows [][]InlineButton) error {
 	sessionRef := extractSessionRefText(text)
-	for _, part := range chatfmt.SplitHTML(text, 3900) {
+	silent := isSilent(ctx)
+	var kb map[string]any
+	if len(rows) > 0 {
+		grid := make([][]map[string]string, 0, len(rows))
+		for _, row := range rows {
+			btns := make([]map[string]string, 0, len(row))
+			for _, b := range row {
+				btns = append(btns, map[string]string{"text": b.Text, "callback_data": b.Data})
+			}
+			if len(btns) > 0 {
+				grid = append(grid, btns)
+			}
+		}
+		if len(grid) > 0 {
+			kb = map[string]any{"inline_keyboard": grid}
+		}
+	}
+	parts := chatfmt.SplitHTML(text, 3900)
+	for i, part := range parts {
 		var sent tgMessage
 		payload := map[string]any{"chat_id": t.chatID, "text": part, "parse_mode": "HTML", "disable_web_page_preview": true}
+		if silent {
+			payload["disable_notification"] = true
+		}
+		if kb != nil && i == len(parts)-1 {
+			payload["reply_markup"] = kb
+		}
 		err := t.withRetry(ctx, func() error { return t.client.Call(ctx, "sendMessage", payload, &sent) })
 		if err != nil && strings.Contains(err.Error(), "can't parse entities") {
 			payload = map[string]any{"chat_id": t.chatID, "text": chatfmt.PlainFromHTML(part), "disable_web_page_preview": true}
+			if silent {
+				payload["disable_notification"] = true
+			}
+			if kb != nil && i == len(parts)-1 {
+				payload["reply_markup"] = kb
+			}
 			err = t.withRetry(ctx, func() error { return t.client.Call(ctx, "sendMessage", payload, &sent) })
 		}
 		if err != nil {
