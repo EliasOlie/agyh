@@ -265,6 +265,11 @@ func (c *TelegramClient) FirstChat(ctx context.Context) (chatID int64, from TgUs
 	}
 }
 
+type msgSessionStore interface {
+	SaveTelegramMsgSession(ctx context.Context, msgID int64, ref string) error
+	LookupTelegramMsgSession(ctx context.Context, msgID int64) (string, bool)
+}
+
 // Telegram is the Telegram channel. It only talks to one chat id: messages
 // from anyone else are ignored, so a leaked bot username grants nothing.
 type Telegram struct {
@@ -272,6 +277,7 @@ type Telegram struct {
 	chatID int64
 
 	msgMu       sync.RWMutex
+	msgStore    msgSessionStore
 	msgSessions map[int64]string
 	msgOrder    []int64
 }
@@ -280,12 +286,17 @@ func NewTelegram(client *TelegramClient, chatID int64) *Telegram {
 	return &Telegram{client: client, chatID: chatID}
 }
 
+func (t *Telegram) setStore(s msgSessionStore) {
+	t.msgMu.Lock()
+	t.msgStore = s
+	t.msgMu.Unlock()
+}
+
 func (t *Telegram) rememberSession(msgID int64, ref string) {
 	if msgID == 0 || ref == "" {
 		return
 	}
 	t.msgMu.Lock()
-	defer t.msgMu.Unlock()
 	if t.msgSessions == nil {
 		t.msgSessions = make(map[int64]string)
 	}
@@ -298,6 +309,13 @@ func (t *Telegram) rememberSession(msgID int64, ref string) {
 		}
 	}
 	t.msgSessions[msgID] = ref
+	st := t.msgStore
+	t.msgMu.Unlock()
+	if st != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = st.SaveTelegramMsgSession(ctx, msgID, ref)
+		cancel()
+	}
 }
 
 func (t *Telegram) lookupSession(msgID int64) string {
@@ -305,8 +323,24 @@ func (t *Telegram) lookupSession(msgID int64) string {
 		return ""
 	}
 	t.msgMu.RLock()
-	defer t.msgMu.RUnlock()
-	return t.msgSessions[msgID]
+	ref := t.msgSessions[msgID]
+	st := t.msgStore
+	t.msgMu.RUnlock()
+	if ref != "" || st == nil {
+		return ref
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if saved, ok := st.LookupTelegramMsgSession(ctx, msgID); ok {
+		t.msgMu.Lock()
+		if t.msgSessions == nil {
+			t.msgSessions = make(map[int64]string)
+		}
+		t.msgSessions[msgID] = saved
+		t.msgMu.Unlock()
+		return saved
+	}
+	return ""
 }
 
 func (t *Telegram) sessionRefForReply(reply *tgMessage) string {
