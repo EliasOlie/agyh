@@ -53,6 +53,7 @@ type codexRecord struct {
 	Payload   struct {
 		ID      string          `json:"id"`
 		Cwd     string          `json:"cwd"`
+		Source  json.RawMessage `json:"source"` // "cli", "vscode", "exec" (headless)... or an object
 		Type    string          `json:"type"`
 		Role    string          `json:"role"`
 		Content json.RawMessage `json:"content"`
@@ -84,6 +85,9 @@ func (c *Codex) Load(ctx context.Context, ref Ref) (model.Session, []model.Messa
 				s.ID = r.Payload.ID
 			}
 			s.Workspace = r.Payload.Cwd
+			if string(r.Payload.Source) == `"exec"` {
+				s.Origin = model.OriginScript
+			}
 		case r.Type == "response_item" && r.Payload.Type == "message":
 			role := r.Payload.Role
 			if role != "user" && role != "assistant" {
@@ -101,6 +105,7 @@ func (c *Codex) Load(ctx context.Context, ref Ref) (model.Session, []model.Messa
 		return s, nil, err
 	}
 	s.Title = firstUserText(msgs)
+	markHubTask(&s, msgs)
 	s.Preview = lastAssistantText(msgs, 160)
 	s.Messages = len(msgs)
 	if s.UpdatedAt.IsZero() {

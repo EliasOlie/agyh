@@ -20,14 +20,12 @@ const (
 
 // hubTaskRules goes in front of every prompt that comes from the hub: who
 // sent it, and what the owner allowed (hubNoPublish or hubPublish).
-const hubTaskRules = `This task was sent by a remote assistant (%s) on the owner's behalf.
+const hubTaskRules = model.HubPromptStart + `%s` + model.HubPromptFrom + `
 Rules: if you change code in a git repository, work on a new branch and leave other people's uncommitted changes alone.
 %s
 If the task asks for a file (PDF, image, spreadsheet...), deliver it with "agyh send <file>": it reaches both the owner's phone and that assistant.
 Finish with a short summary of what you did, what you tested and what is left, in the language of the task.
-
-Task:
-`
+` + model.HubPromptTask
 
 const (
 	hubNoPublish = `Do not push, deploy, publish, or change production systems or data: the owner approved this task without publishing. ` +
@@ -61,6 +59,7 @@ var hubTaskEnv = func() []string {
 // hubTask remembers how to continue a task that ended.
 type hubTask struct {
 	agent, dir, session string
+	whole               bool // a folder of projects, not one project
 	running             bool
 	link                *hubLink
 	files               []hubFile // delivered to the hub, sent with the result
@@ -88,6 +87,9 @@ func (h *hubLink) runTask(ctx context.Context, a hubApproval, expiry time.Durati
 			verb = "Continuar tarefa / Continue task · "
 		}
 		ask.Title = fmt.Sprintf("🛠️ %s%s em / in %s", verb, t.agent, shortWS(t.dir))
+		if t.whole {
+			ask.Title += "\n⚠️ Pasta inteira, vários projetos / whole folder, several projects"
+		}
 		d := b.askHub(actx, ask, expiry)
 		if d.Verdict != policy.Allow {
 			h.report(actx, "/agyh/approvals/"+a.ID, map[string]string{"verdict": "denied"})
@@ -167,7 +169,7 @@ func (b *Bridge) prepareHubTask(a hubApproval, publish bool) (*hubTask, []string
 		b.hubMu.Lock()
 		prev := b.hubTasks[a.Continue]
 		if prev != nil {
-			t = &hubTask{agent: prev.agent, dir: prev.dir, session: prev.session}
+			t = &hubTask{agent: prev.agent, dir: prev.dir, whole: prev.whole, session: prev.session}
 		}
 		running := prev != nil && prev.running
 		b.hubMu.Unlock()
@@ -185,11 +187,11 @@ func (b *Bridge) prepareHubTask(a hubApproval, publish bool) (*hubTask, []string
 		if !b.hasRunner(a.Agent) {
 			return nil, nil, fmt.Errorf("unknown agent %q", a.Agent)
 		}
-		dir, err := b.workspace(a.Workspace)
+		dir, whole, err := b.taskDir(a.Workspace)
 		if err != nil {
-			return nil, nil, fmt.Errorf("unknown workspace %q", a.Workspace)
+			return nil, nil, err
 		}
-		t = &hubTask{agent: a.Agent, dir: dir}
+		t = &hubTask{agent: a.Agent, dir: dir, whole: whole}
 		argv = expandRunner(b.cfg.Runners[a.Agent], prompt)
 	}
 	switch t.agent { // the JSON answer carries the session id, needed to continue

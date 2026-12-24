@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -57,6 +58,9 @@ const debounce = 120 * time.Millisecond
 type Options struct {
 	Query   string
 	Project string
+	// Here is the project folder agyh was opened in ("" = none): its sessions
+	// come first.
+	Here string
 	// Remote describes chat channels for the footer, e.g. "telegram ✓  whatsapp ✗".
 	// Empty means none is connected, and the footer shows how to connect one.
 	Remote string
@@ -67,10 +71,24 @@ type Options struct {
 type debounceMsg struct{ seq int }
 
 type resultsMsg struct {
-	seq  int
-	hits []store.Hit
-	err  error
+	seq int
+	results
 }
+
+type results struct {
+	hits   []store.Hit
+	here   int // the first ones, from the folder agyh was opened in
+	hidden int // started by agents, left out
+	err    error
+}
+
+// Who started the sessions shown (ctrl+t cycles).
+const (
+	showYours = iota
+	showAgents
+	showAll
+	showModes
+)
 
 var (
 	accent    = lipgloss.AdaptiveColor{Light: "#5A3FD6", Dark: "#A78BFA"}
@@ -97,18 +115,19 @@ type Model struct {
 	seq     int      // latest search request; older results are dropped
 	loading bool
 
-	search  textinput.Model
-	prompt  textinput.Model
-	view    viewport.Model
-	mode    mode
-	agent   int
-	hits    []store.Hit
+	search textinput.Model
+	prompt textinput.Model
+	view   viewport.Model
+	mode   mode
+	agent  int
+	folder string // Options.Here
+	show   int
+	results
 	cursor  int
 	offset  int
 	width   int
 	height  int
 	status  string
-	err     error
 	result  Result
 	current *store.Hit
 
@@ -138,7 +157,7 @@ func New(ctx context.Context, st *store.Store, o Options) *Model {
 	np := textinput.New()
 	np.Prompt = "prompt: "
 	np.Placeholder = "optional first message (empty just opens the agent)"
-	m := &Model{ctx: ctx, st: st, project: o.Project, remote: o.Remote, search: in, prompt: pr, newPrompt: np,
+	m := &Model{ctx: ctx, st: st, project: o.Project, folder: o.Here, remote: o.Remote, search: in, prompt: pr, newPrompt: np,
 		view: viewport.New(80, 20), agents: availableAgents(ctx, st), workspaces: o.Workspaces}
 	m.colors, _ = st.ProjectColors(ctx)
 	m.refresh()
@@ -190,14 +209,36 @@ func Run(ctx context.Context, st *store.Store, o Options) (Result, error) {
 func (m *Model) Init() tea.Cmd { return textinput.Blink }
 
 func (m *Model) filter() store.Filter {
-	return store.Filter{Agent: m.agents[m.agent], Project: m.project, Limit: 100, IncludeSubs: m.project != ""}
+	return store.Filter{Agent: m.agents[m.agent], Project: m.project, Limit: 100, IncludeSubs: m.project != "",
+		HideAgents: m.show == showYours && m.project == "", OnlyAgents: m.show == showAgents}
 }
 
-func (m *Model) query(q string, f store.Filter) ([]store.Hit, error) {
-	if strings.TrimSpace(q) == "" {
-		return m.st.List(m.ctx, f)
+// query lists or searches, the folder agyh was opened in first.
+func (m *Model) query(q string, f store.Filter) (r results) {
+	find := func(f store.Filter) []store.Hit {
+		if r.err != nil {
+			return nil
+		}
+		var hits []store.Hit
+		if strings.TrimSpace(q) == "" {
+			hits, r.err = m.st.List(m.ctx, f)
+		} else {
+			hits, r.err = m.st.Search(m.ctx, q, f)
+		}
+		return hits
 	}
-	return m.st.Search(m.ctx, q, f)
+	if m.folder != "" && f.Project == "" {
+		in := f
+		in.Under, f.NotUnder = m.folder, m.folder
+		r.hits = find(in)
+		r.here = len(r.hits)
+	}
+	r.hits = append(r.hits, find(f)...)
+	if r.err == nil {
+		f.NotUnder = ""
+		r.hidden, r.err = m.st.HiddenAgents(m.ctx, q, f)
+	}
+	return r
 }
 
 // refresh queries synchronously (startup, after saving to a project).
@@ -206,8 +247,8 @@ func (m *Model) refresh() {
 	m.apply(m.query(m.search.Value(), m.filter()))
 }
 
-func (m *Model) apply(hits []store.Hit, err error) {
-	m.hits, m.err, m.loading = hits, err, false
+func (m *Model) apply(r results) {
+	m.results, m.loading = r, false
 	if m.cursor >= len(m.hits) {
 		m.cursor = max(len(m.hits)-1, 0)
 	}
@@ -228,15 +269,25 @@ func (m *Model) scheduleSearch(wait time.Duration) tea.Cmd {
 func (m *Model) searchNow(seq int) tea.Cmd {
 	q, f := m.search.Value(), m.filter()
 	return func() tea.Msg {
-		hits, err := m.query(q, f)
-		return resultsMsg{seq: seq, hits: hits, err: err}
+		return resultsMsg{seq: seq, results: m.query(q, f)}
 	}
 }
 
 func (m *Model) listHeight() int { return max(m.height-7, 3) }
 
+// rows that fit: two lines each, and one for the line between "here" and the rest.
+func (m *Model) rows() int {
+	h := m.listHeight()
+	if m.divided() {
+		h--
+	}
+	return max(h/2, 1)
+}
+
+func (m *Model) divided() bool { return m.here > 0 && m.here < len(m.hits) }
+
 func (m *Model) clampOffset() {
-	h := m.listHeight() / 2 // two lines per row
+	h := m.rows()
 	if m.cursor < m.offset {
 		m.offset = m.cursor
 	}
@@ -271,7 +322,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.searchNow(msg.seq)
 	case resultsMsg:
 		if msg.seq == m.seq {
-			m.apply(msg.hits, msg.err)
+			m.apply(msg.results)
 		}
 		return m, nil
 	case tea.KeyMsg:
@@ -307,9 +358,9 @@ func (m *Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "down", "ctrl+j":
 		m.cursor = min(m.cursor+1, max(len(m.hits)-1, 0))
 	case "pgup":
-		m.cursor = max(m.cursor-m.listHeight()/2, 0)
+		m.cursor = max(m.cursor-m.rows(), 0)
 	case "pgdown":
-		m.cursor = min(m.cursor+m.listHeight()/2, max(len(m.hits)-1, 0))
+		m.cursor = min(m.cursor+m.rows(), max(len(m.hits)-1, 0))
 	case "tab", "shift+tab":
 		if len(m.agents) <= 2 {
 			return m, nil // only one agent has sessions: nothing to cycle
@@ -333,6 +384,13 @@ func (m *Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.openProjects()
 	case "ctrl+n":
 		return m.openNew()
+	case "ctrl+t":
+		if m.project != "" {
+			return m, nil // a project shows everything saved in it
+		}
+		m.show = (m.show + 1) % showModes
+		m.cursor, m.offset = 0, 0
+		return m, m.scheduleSearch(0)
 	case "ctrl+y":
 		m.copyID()
 	default:
@@ -818,12 +876,25 @@ func (m *Model) View() string {
 	if m.agents[m.agent] != "" {
 		scope = m.agents[m.agent]
 	}
+	switch {
+	case m.project != "":
+	case m.show == showAgents:
+		scope += " · 🤖 only started by agents"
+	case m.show == showAll:
+		scope += " · yours + 🤖 agents"
+	}
 	if m.loading {
 		scope += " · searching…"
 	}
 	line := header + mutedSt.Render(fmt.Sprintf("  %s · %d sessions", scope, len(m.hits)))
 	if m.project != "" {
 		line += "  " + m.projectStyle(m.project).Bold(true).Render("● "+m.project)
+	}
+	if m.here > 0 {
+		line += mutedSt.Render(fmt.Sprintf(" · 📁 %d in %s", m.here, filepath.Base(m.folder)))
+	}
+	if m.hidden > 0 {
+		line += mutedSt.Render(fmt.Sprintf(" · 🤖 %d from agents hidden", m.hidden))
 	}
 	sb.WriteString(line + "\n")
 	if m.mode == modeProject {
@@ -837,11 +908,13 @@ func (m *Model) View() string {
 	if len(m.hits) == 0 && m.err == nil {
 		sb.WriteString(mutedSt.Render("  nothing here yet — run `agyh index` or change the filter") + "\n")
 	}
-	rows := m.listHeight() / 2
-	for i := m.offset; i < len(m.hits) && i < m.offset+rows; i++ {
+	for i := m.offset; i < len(m.hits) && i < m.offset+m.rows(); i++ {
+		if m.divided() && i == m.here {
+			sb.WriteString(mutedSt.Render("  ── other folders "+strings.Repeat("─", max(m.width-22, 0))) + "\n")
+		}
 		sb.WriteString(m.renderRow(i) + "\n")
 	}
-	keys := "type to search · ↑/↓ · enter open · ctrl+o resume · ctrl+n new · ctrl+g projects · ctrl+p save"
+	keys := "type to search · ↑/↓ · enter open · ctrl+o resume · ctrl+n new · ctrl+g projects · ctrl+p save · ctrl+t agents"
 	if len(m.agents) > 2 {
 		keys += " · tab agent"
 	}
@@ -868,7 +941,7 @@ func (m *Model) renderRow(i int) string {
 	when := ago(h.UpdatedAt)
 	ws := hook.ShortenHome(h.Workspace)
 	titleW := max(m.width-len(when)-14, 10)
-	title := model.Truncate(h.Title, titleW)
+	title := model.Truncate(h.Label(), titleW)
 	marker := "  "
 	line1 := fmt.Sprintf("%s%s %s", marker, tag, title)
 	if i == m.cursor {

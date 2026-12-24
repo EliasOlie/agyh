@@ -243,6 +243,9 @@ func (b *Bridge) newSession(ctx context.Context, m Markup, rest string) string {
 	}
 	attached := b.attached.take()
 	argv := runnerArgv(b.cfg.Runners[agent], prompt, attached)
+	if err := b.store.RememberPrompt(ctx, agent, formatFollowupPrompt(prompt, attached)); err != nil {
+		b.log.Warn("remember prompt", "err", err)
+	}
 	runID := b.nextRunID("n")
 	b.launchTrackedRun(activeRun{
 		ID:        runID,
@@ -319,11 +322,27 @@ func (b *Bridge) replySession(ctx context.Context, m Markup, rest string) string
 		live, openOnPC = b.liveSession(sess.Agent, sess.ID)
 	}
 	if openOnPC && live.Busy() && sess.Agent == "claude" {
-		b.EnqueueFollowup(sess.Agent, sess.ID, fullPrompt)
-		return fmt.Sprintf("📥 %s %s (%s) está trabalhando no PC (PID %d). Mensagem na fila — será entregue à sessão aberta assim que a tarefa atual terminar%s.",
+		if err := b.EnqueueFollowup(sess.Agent, sess.ID, fullPrompt); err != nil {
+			return "Error: " + m.Escape(err.Error())
+		}
+		return fmt.Sprintf("📥 %s %s (%s) está trabalhando no PC (PID %d). Mensagem na fila — será entregue assim que a tarefa atual terminar, e eu aviso aqui%s.",
 			badge, m.Bold(sess.Agent), m.Code(shortID), live.PID, with)
 	}
 
+	dir := b.continueSession(sess, argv)
+	msg := fmt.Sprintf("↩️ Enviado para %s %s (%s) em %s%s…",
+		badge, m.Bold(sess.Agent), m.Code(shortID), m.Code(shortWS(dir)), with)
+	if openOnPC && live.Busy() {
+		msg += fmt.Sprintf("\n⚠️ Sessão parece estar ativa no PC (PID %d) — executando em paralelo (sem fila de Stop hook para %s).", live.PID, sess.Agent)
+	} else if openOnPC {
+		msg += fmt.Sprintf("\n⚠️ Sessão ainda está aberta no PC (parada, PID %d) — rodando em paralelo.", live.PID)
+	}
+	return msg
+}
+
+// continueSession runs a follow-up headlessly and reports the answer. It
+// returns the directory it runs in.
+func (b *Bridge) continueSession(sess model.Session, argv []string) string {
 	dir := sess.Workspace
 	if dir != "" {
 		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
@@ -337,6 +356,7 @@ func (b *Bridge) replySession(ctx context.Context, m Markup, rest string) string
 			dir, _ = os.UserHomeDir()
 		}
 	}
+	shortID, badge := sess.ShortID(), agentEmoji(sess.Agent)
 	runID := shortID
 	if existing, _ := b.findRun(runID); existing != nil {
 		runID = b.nextRunID("r")
@@ -385,14 +405,7 @@ func (b *Bridge) replySession(ctx context.Context, m Markup, rest string) string
 			return sb.String(), rows
 		})
 	})
-	msg := fmt.Sprintf("↩️ Enviado para %s %s (%s) em %s%s…",
-		badge, m.Bold(sess.Agent), m.Code(shortID), m.Code(shortWS(dir)), with)
-	if openOnPC && live.Busy() {
-		msg += fmt.Sprintf("\n⚠️ Sessão parece estar ativa no PC (PID %d) — executando em paralelo (sem fila de Stop hook para %s).", live.PID, sess.Agent)
-	} else if openOnPC {
-		msg += fmt.Sprintf("\n⚠️ Sessão ainda está aberta no PC (parada, PID %d) — rodando em paralelo.", live.PID)
-	}
-	return msg
+	return dir
 }
 
 func (b *Bridge) launchTrackedRun(
@@ -577,16 +590,6 @@ func (b *Bridge) defaultRunner() string {
 
 // hasRunner: an agent with a non-empty runner (an empty list disables it).
 func (b *Bridge) hasRunner(agent string) bool { return len(b.cfg.Runners[agent]) > 0 }
-
-// workspace only accepts configured workspaces, so chat can't point a runner anywhere.
-func (b *Bridge) workspace(name string) (string, error) {
-	for _, w := range b.cfg.Workspaces {
-		if filepath.Base(w) == name || w == name {
-			return w, nil
-		}
-	}
-	return "", fmt.Errorf("unknown workspace %q: see /ws", name)
-}
 
 func expandRunner(tmpl []string, prompt string) []string {
 	argv := make([]string, len(tmpl))

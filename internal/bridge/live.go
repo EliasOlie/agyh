@@ -1,7 +1,9 @@
 package bridge
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,7 +37,13 @@ func findLiveSession(agent, sessionID string) (LiveSession, bool) {
 	}
 	switch agent {
 	case "claude":
-		return findLiveClaudeSession(claudeSessionsDir(), sessionID, pidAlive)
+		dir := claudeSessionsDir()
+		s, ok := findLiveClaudeSession(dir, sessionID, pidAlive)
+		// A forgotten background command keeps the status busy after the answer.
+		if ok && s.Busy() && claudeTurnEnded(filepath.Join(filepath.Dir(dir), "projects"), sessionID, time.Now()) {
+			s.Status = "idle"
+		}
+		return s, ok
 	case "agy":
 		procs := listProcesses()
 		if s, ok := findLiveProcessByArg(procs, "agy", sessionID); ok {
@@ -47,6 +55,46 @@ func findLiveSession(agent, sessionID string) (LiveSession, bool) {
 	default:
 		return LiveSession{}, false
 	}
+}
+
+// turnQuiet leaves the Stop hook time to take queued messages first.
+const turnQuiet = 10 * time.Second
+
+// claudeTurnEnded: the last message of the transcript is a finished answer,
+// written a while ago.
+func claudeTurnEnded(projects, sessionID string, now time.Time) bool {
+	files, _ := filepath.Glob(filepath.Join(projects, "*", sessionID+".jsonl"))
+	if len(files) != 1 {
+		return false
+	}
+	f, err := os.Open(files[0])
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || now.Sub(st.ModTime()) < turnQuiet {
+		return false
+	}
+	raw, err := io.ReadAll(io.NewSectionReader(f, max(st.Size()-1<<20, 0), 1<<20))
+	if err != nil {
+		return false
+	}
+	lines := bytes.Split(raw, []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		var r struct {
+			Type        string `json:"type"`
+			IsSidechain bool   `json:"isSidechain"`
+			Message     struct {
+				StopReason string `json:"stop_reason"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(lines[i], &r) != nil || r.IsSidechain || (r.Type != "user" && r.Type != "assistant") {
+			continue
+		}
+		return r.Type == "assistant" && r.Message.StopReason == "end_turn"
+	}
+	return false
 }
 
 func claudeSessionsDir() string {

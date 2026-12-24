@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 	parent     TEXT NOT NULL DEFAULT '',
 	path       TEXT NOT NULL DEFAULT '',
 	mtime      INTEGER NOT NULL DEFAULT 0,
+	origin     TEXT NOT NULL DEFAULT '',
 	UNIQUE (agent, id)
 );
 CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
@@ -77,6 +78,20 @@ CREATE TABLE IF NOT EXISTS telegram_msg_sessions (
 	msg_id      INTEGER PRIMARY KEY,
 	session_ref TEXT NOT NULL,
 	created_at  INTEGER NOT NULL
+);
+-- Prompts you sent with /new or agyh new: they run headlessly, but you started them.
+CREATE TABLE IF NOT EXISTS own_prompts (
+	agent TEXT NOT NULL,
+	hash  TEXT NOT NULL,
+	PRIMARY KEY (agent, hash)
+);
+-- Phone messages waiting for a busy session on this machine.
+CREATE TABLE IF NOT EXISTS followups (
+	id         INTEGER PRIMARY KEY,
+	agent      TEXT NOT NULL,
+	session    TEXT NOT NULL,
+	prompt     TEXT NOT NULL,
+	created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS telegram_sent_files (
 	msg_id    INTEGER PRIMARY KEY,
@@ -150,24 +165,35 @@ func tableExists(ctx context.Context, tx *sql.Tx, name string) bool {
 // addColumns brings tables created by older versions up to date with
 // additive changes (no rebuild, user data untouched).
 func addColumns(db *sql.DB) error {
-	rows, err := db.Query(`SELECT name FROM pragma_table_info('projects')`)
-	if err != nil {
+	if ok, err := hasColumn(db, "projects", "color"); err != nil {
 		return err
-	}
-	have := map[string]bool{}
-	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
-			rows.Close()
-			return err
-		}
-		have[n] = true
-	}
-	rows.Close()
-	if !have["color"] {
+	} else if !ok {
 		if _, err := db.Exec(`ALTER TABLE projects ADD COLUMN color TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
-	return nil
+	if ok, err := hasColumn(db, "sessions", "origin"); err != nil || ok {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, stmt := range []string{
+		`ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT ''`,
+		// The next sync reads every session again and fills it in.
+		`UPDATE sessions SET mtime = 0`,
+	} {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func hasColumn(db *sql.DB, table, column string) (bool, error) {
+	var n int
+	err := db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n)
+	return n > 0, err
 }

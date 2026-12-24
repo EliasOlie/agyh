@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -17,7 +18,11 @@ type Filter struct {
 	Agent       string
 	Project     string
 	Workspace   string // substring match
+	Under       string // only this directory and what is inside it
+	NotUnder    string // everything but that directory
 	IncludeSubs bool   // include sub-agent conversations
+	HideAgents  bool   // leave out sessions started by programs and remote assistants
+	OnlyAgents  bool   // only those
 	Limit       int
 }
 
@@ -28,7 +33,7 @@ type Hit struct {
 	Projects []string `json:"projects,omitempty"`
 }
 
-const sessionCols = `s.agent, s.id, s.title, s.preview, s.workspace, s.started_at, s.updated_at, s.messages, s.status, s.parent, s.path`
+const sessionCols = `s.agent, s.id, s.title, s.preview, s.workspace, s.started_at, s.updated_at, s.messages, s.status, s.parent, s.path, s.origin`
 
 // projectSep joins project names inside one column (ASCII unit separator:
 // project names are validated and can never contain it).
@@ -57,6 +62,22 @@ func (f Filter) where(args *[]any) string {
 		conds = append(conds, "s.workspace LIKE ?")
 		*args = append(*args, "%"+f.Workspace+"%")
 	}
+	// The directory itself, or a path that continues after its separator.
+	const under = "(s.workspace = ? OR substr(s.workspace, 1, length(?)) = ?)"
+	if f.Under != "" {
+		conds = append(conds, under)
+		*args = append(*args, underArgs(f.Under)...)
+	}
+	if f.NotUnder != "" {
+		conds = append(conds, "NOT "+under)
+		*args = append(*args, underArgs(f.NotUnder)...)
+	}
+	if f.HideAgents {
+		conds = append(conds, "s.origin = ''")
+	}
+	if f.OnlyAgents {
+		conds = append(conds, "s.origin <> ''")
+	}
 	if !f.IncludeSubs {
 		conds = append(conds, "s.parent = ''")
 	}
@@ -64,6 +85,11 @@ func (f Filter) where(args *[]any) string {
 		return "1=1"
 	}
 	return strings.Join(conds, " AND ")
+}
+
+func underArgs(dir string) []any {
+	inside := strings.TrimRight(dir, `/\`) + string(filepath.Separator)
+	return []any{dir, inside, inside}
 }
 
 func (f Filter) limit() int {
@@ -96,6 +122,21 @@ func (s *Store) Search(ctx context.Context, text string, f Filter) ([]Hit, error
 	args = append(args, recencyArgs(time.Now())...)
 	args = append(args, f.limit())
 	return s.query(ctx, q, args...)
+}
+
+// HiddenAgents counts what HideAgents left out of a List (text "") or Search.
+func (s *Store) HiddenAgents(ctx context.Context, text string, f Filter) (int, error) {
+	if !f.HideAgents {
+		return 0, nil
+	}
+	f.HideAgents, f.OnlyAgents = false, true
+	from, args := `sessions s WHERE `, []any{}
+	if match := FTSQuery(text); match != "" {
+		from, args = `sessions_fts f JOIN sessions s ON s.rid = f.rowid WHERE sessions_fts MATCH ? AND `, []any{match}
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM `+from+f.where(&args), args...).Scan(&n)
+	return n, err
 }
 
 // Recency tiers: a match from this week outranks an equally good match from
@@ -147,7 +188,7 @@ func (s *Store) query(ctx context.Context, q string, args ...any) ([]Hit, error)
 		var started, updated int64
 		var projects sql.NullString
 		if err := rows.Scan(&h.Agent, &h.ID, &h.Title, &h.Preview, &h.Workspace, &started, &updated,
-			&h.Messages, &h.Status, &h.Parent, &h.Path, &projects, &h.Snippet); err != nil {
+			&h.Messages, &h.Status, &h.Parent, &h.Path, &h.Origin, &projects, &h.Snippet); err != nil {
 			return nil, err
 		}
 		h.StartedAt, h.UpdatedAt = fromUnix(started), fromUnix(updated)

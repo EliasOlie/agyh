@@ -46,7 +46,7 @@ var (
 func init() {
 	registry = []chatCommand{
 		{names: []string{"chats", "sessoes"}, aliases: []string{"history", "sessões", "historico", "histórico"},
-			args: "[n]", help: "recent sessions / sessões recentes", run: cmdChats},
+			args: "[n] [agentes|todas]", help: "recent sessions / sessões recentes", run: cmdChats},
 		{names: []string{"search", "buscar"}, aliases: []string{"pesquisar", "busca"},
 			args: "<words>", help: "full-text search / busca em todo o histórico", run: cmdSearch},
 		{names: []string{"show", "ver"}, aliases: []string{"exibir"},
@@ -114,20 +114,42 @@ func cmdStart(_ context.Context, b *Bridge, m Markup, _ string) string { return 
 func cmdHelp(_ context.Context, b *Bridge, m Markup, _ string) string  { return b.help(m) }
 
 func cmdChats(ctx context.Context, b *Bridge, m Markup, rest string) string {
-	n := 8
-	if v, err := strconv.Atoi(rest); err == nil && v > 0 && v <= 30 {
-		n = v
+	f := store.Filter{Limit: 8, HideAgents: true}
+	title := "Recent sessions / Sessões recentes"
+	for _, w := range strings.Fields(strings.ToLower(rest)) {
+		switch w {
+		case "agentes", "agents":
+			f.HideAgents, f.OnlyAgents = false, true
+			title = "🤖 Started by agents / Iniciadas por agentes"
+		case "todas", "todos", "all":
+			f.HideAgents, f.OnlyAgents = false, false
+		default:
+			if v, err := strconv.Atoi(w); err == nil && v > 0 && v <= 30 {
+				f.Limit = v
+			}
+		}
 	}
-	hits, err := b.store.List(ctx, store.Filter{Limit: n})
-	return b.listReply(m, "Recent sessions / Sessões recentes", hits, err)
+	hits, err := b.store.List(ctx, f)
+	return b.listReply(m, title, hits, err) + b.hiddenNote(ctx, m, "", f, "/chats agentes")
 }
 
 func cmdSearch(ctx context.Context, b *Bridge, m Markup, rest string) string {
 	if rest == "" {
 		return "Usage / Uso: /search <words> ou /buscar <termos>"
 	}
-	hits, err := b.store.Search(ctx, rest, store.Filter{Limit: 8})
-	return b.listReply(m, "Results for / Resultados para "+m.Bold(m.Escape(rest)), hits, err)
+	f := store.Filter{Limit: 8, HideAgents: true}
+	hits, err := b.store.Search(ctx, rest, f)
+	return b.listReply(m, "Results for / Resultados para "+m.Bold(m.Escape(rest)), hits, err) +
+		b.hiddenNote(ctx, m, rest, f, "/chats agentes")
+}
+
+// hiddenNote says how many sessions of agents a list left out.
+func (b *Bridge) hiddenNote(ctx context.Context, m Markup, text string, f store.Filter, see string) string {
+	n, err := b.store.HiddenAgents(ctx, text, f)
+	if err != nil || n == 0 {
+		return ""
+	}
+	return fmt.Sprintf("\n🤖 +%d de agentes / from agents: %s", n, m.Code(see))
 }
 
 func cmdProject(ctx context.Context, b *Bridge, m Markup, rest string) string {
@@ -298,7 +320,7 @@ func (b *Bridge) listReply(m Markup, title string, hits []store.Hit, err error) 
 	sb.WriteString(title + "\n")
 	for i, h := range hits {
 		fmt.Fprintf(&sb, "\n%d. %s %s\n   %s · %s · %s\n", i+1, m.Bold("["+h.Agent+"]"),
-			m.Escape(model.Truncate(h.Title, 70)), m.Escape(shortWS(h.Workspace)), Ago(h.UpdatedAt), m.Code(h.ShortID()))
+			m.Escape(model.Truncate(h.Label(), 70)), m.Escape(shortWS(h.Workspace)), Ago(h.UpdatedAt), m.Code(h.ShortID()))
 		if h.Snippet != "" {
 			sb.WriteString("   " + m.Escape(model.Truncate(h.Snippet, 120)) + "\n")
 		}
@@ -372,6 +394,16 @@ func (b *Bridge) workspaces(m Markup) string {
 	sb.WriteString(m.Bold("Workspaces") + " (use with /new @name)\n")
 	for _, w := range b.cfg.Workspaces {
 		fmt.Fprintf(&sb, "\n• %s  %s", m.Code(filepath.Base(w)), m.Escape(shortWS(w)))
+	}
+	if set := b.projectSet(); len(set.Groups) > 0 {
+		names, others := offered(set)
+		sb.WriteString("\n\n" + m.Bold("Projects / Projetos"))
+		for _, n := range names {
+			sb.WriteString("\n• " + m.Code(n))
+		}
+		if others > 0 {
+			fmt.Fprintf(&sb, "\n+%d sem uso / unused", others)
+		}
 	}
 	return sb.String()
 }

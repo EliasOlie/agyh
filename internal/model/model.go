@@ -18,6 +18,9 @@ type Session struct {
 	Messages  int       `json:"messages"`
 	Status    string    `json:"status,omitempty"`
 	Parent    string    `json:"parent,omitempty"`
+	// Origin says who started it: "" a person, OriginScript a program running
+	// the agent headlessly, OriginHub+name a remote assistant.
+	Origin string `json:"origin,omitempty"`
 	// Path is the file the session was loaded from; ModTime drives incremental indexing.
 	Path    string    `json:"-"`
 	ModTime time.Time `json:"-"`

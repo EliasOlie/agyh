@@ -281,8 +281,11 @@ func (b *Bridge) hubStatus(ctx context.Context) hubStatus {
 			st.Agents = append(st.Agents, agent)
 		}
 	}
-	for _, w := range b.cfg.Workspaces {
-		st.Workspaces = append(st.Workspaces, filepath.Base(w))
+	set := b.projectSet()
+	names, _ := offered(set)
+	st.Workspaces = append(st.Workspaces, names...)
+	for _, g := range set.Groups {
+		st.Workspaces = append(st.Workspaces, filepath.Base(g)+wholeGroup)
 	}
 	b.limitsMu.Lock()
 	st.Limits = b.limitsLast

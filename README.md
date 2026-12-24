@@ -121,8 +121,8 @@ agyh new claude -w @pdv -p pagamentos               # …that joins a project
 
 | Command | What it does |
 |---|---|
-| `agyh [words]` | Interactive browser (TUI). `-p <project>` scopes it. |
-| `agyh ls` / `agyh search <words>` | List or search. Filters: `--agent`, `--project`, `--workspace`, `--all` (sub-agents), `-n`, `--json`. |
+| `agyh [words]` | Interactive browser (TUI). Opened inside a project (the closest Git repository, else the current folder), it lists that project's sessions first. `-p <project>` scopes it, `ctrl+t` switches between your sessions, the ones started by agents, and all. |
+| `agyh ls` / `agyh search <words>` | List or search. Filters: `--agent`, `--project`, `--workspace`, `-n`, `--json`. Sessions [started by agents](#sessions-started-by-agents) are hidden and counted: `--agents` shows only them, `--all` everything (sub-agents too). |
 | `agyh show <id>` | Metadata and messages. `--last N`, `--json`. |
 | `agyh resume [<id> \| --last]` | Exec the agent in the session's workspace. `--print` shows the command instead. |
 | `agyh new [claude\|agy\|codex] [prompt…]` | Start a new session in a workspace (`-w dir` or `-w @name`, default: current directory); with `-p project` it joins that project once agyh sees it. |
@@ -140,6 +140,10 @@ agyh new claude -w @pdv -p pagamentos               # …that joins a project
 | `agyh mcp apply <server>… --to <agents>` / `agyh mcp remove` / `agyh mcp links` | Copy MCP servers (with their tokens) between agents, converting formats; tracked and reversible. |
 | `agyh mcp` | MCP servers configured in each agent, grouped by name. Secrets are never shown. `--agent`, `--json`. |
 | `agyh doctor` | Check agents, index, channels and bridge. |
+
+### Sessions started by agents
+
+Scripts and other agents that run `claude -p`, `agy -p` or `codex exec`, and [hub](#hub-optional) tasks, fill the history with sessions you never typed in. Lists and searches leave them out and say how many there are. agyh reads this from what each agent records (Claude Code's `entrypoint`, Antigravity's prompt history, Codex's `source`), never from titles or folder names. Sessions you start from the phone (`/new`) or with `agyh new` are yours and stay visible, and so does anything saved in a project.
 
 ## Remote control
 
@@ -226,7 +230,7 @@ Add your own patterns in the config: `"policy": {"safe": ["^make\\s+test(\\s|$)"
 
 | Command / Comando | What it does / O que faz |
 |---|---|
-| `/chats [n]` · `/sessoes` | Recent sessions from every agent / Sessões recentes |
+| `/chats [n] [agentes\|todas]` · `/sessoes` | Recent sessions you started; `agentes` = only the ones started by agents, `todas` = all / Sessões recentes |
 | `/search <words>` · `/buscar` | Full-text search / Busca em todo o histórico |
 | `/show <id>` · `/ver` | Details and messages / Detalhes e mensagens da conversa |
 | `/save <id> <project> [note]` · `/salvar` | Save a session into a project / Salvar sessão no projeto |
@@ -236,7 +240,7 @@ Add your own patterns in the config: `"policy": {"safe": ["^make\\s+test(\\s|$)"
 | `/running` · `/rodando` | Running background tasks and queued follow-ups / Tarefas em execução e fila |
 | `/tail [id]` · `/logs` | Live output of a running task / Saída ao vivo de uma tarefa |
 | `/cancel [id]` · `/cancelar` | Cancel a running task or drop a queued follow-up / Cancelar tarefa ou item da fila |
-| `/ws` | Workspaces `/new` may use |
+| `/ws` | Workspaces `/new` may use, and the projects inside them |
 | `/pending` · `/pendentes` | Pending approvals and queued follow-ups / Aprovações pendentes e fila |
 | `/auto [off <id>]` | Autonomous sessions / Sessões em modo autônomo |
 | `/get <path>` · `/arquivo` | Send me a file from this machine / Receber um arquivo desta máquina |
@@ -256,7 +260,7 @@ Add your own patterns in the config: `"policy": {"safe": ["^make\\s+test(\\s|$)"
 
 **Continuing sessions & long tasks:**
 - **Swipe-reply on Telegram:** replying directly to any session notification (including multipart messages — the `message_id → session` map is persisted in SQLite across bridge restarts) turns your message into `/reply <id> <text>`.
-- **No duplicate PC sessions:** before running `/reply`, the bridge checks whether that session is already active on your machine (`~/.claude/sessions/<pid>.json` for Claude Code; active process/transcript checks for `agy` and `codex`). When a Claude Code session is busy on your PC, the message is queued and handed straight to that running process on its next `Stop` hook instead of spawning a second copy.
+- **No duplicate PC sessions:** before running `/reply`, the bridge checks whether that session is already active on your machine (`~/.claude/sessions/<pid>.json` for Claude Code; active process/transcript checks for `agy` and `codex`). When a Claude Code session is busy on your PC, the message is queued and handed straight to that running process on its next `Stop` hook instead of spawning a second copy. The queue is on disk, so it survives a bridge restart. If the session finished its answer (even with a background command still running) or was closed, the message runs as a normal `/reply` instead. You are told when it is delivered, when it is still waiting after 10 minutes, and when it could not be delivered (a message older than 12 hours is given back, never run).
 - **Long-running jobs:** `/new` and `/reply` run with a **3-hour** timeout, send progress heartbeats every **30 minutes** (with inline `📟 Tail` / `🛑 Cancel` buttons on Telegram), warn **10 minutes** before timeout, and can be inspected with `/tail [id]` or stopped anytime with `/cancel [id]`.
 - **Quiet hours & voice notes:** set `"bridge": {"quiet_hours": "23:00-07:00"}` to deliver non-critical notifications (`Stop` and heartbeats) silently on Telegram overnight, and `"transcribe": {"provider": "groq"|"openai"|"gemini"|"command"}` to auto-transcribe voice notes into `/new` or swipe-reply `/reply`.
 - **Plan limits:** `/limits` (or `agyh limits [--json]`) asks each agent's own CLI (`claude -p /usage`, `agy usage`) how much of its plan is left; no model call is made and agyh never reads their credentials. With `"limits": {"alerts": true, "warn_percent": 80}` the bridge checks every 15 minutes and tells you when a window is running out (80% and 95% used) and when it renews. An output agyh does not recognize shows as unreadable, never as a number.
@@ -353,8 +357,8 @@ agyh resume <id>                               # reopens a Claude Code / Codex s
 
 `"hub": {"url": "https://hub.example.com", "token": "..."}` links the bridge to a server **you** run, so a remote assistant can see what your agents are doing and ask for your approval. It is off by default, and the bridge only calls out: the hub can't reach it.
 
-- **Sent:** machine name, agent and project (or folder) name of running and recent sessions, number of pending approvals, plan limits. Never titles, messages, commands or full paths.
-- **Tasks:** the assistant may propose a task (agent, workspace, prompt) or continue an earlier one. You see the whole prompt and tap to start it, **without publishing** (✅) or **with push and deploy** (🚀, that task only; the assistant can ask for it but only you grant it); only agents and workspaces from your config are accepted, two at a time. The agent is told to work on a new branch, `git push` fails inside a task approved without publishing, and its final answer goes back to the hub. What the task delivers with `agyh send` goes to your phone **and** to the hub, under the same rules as any other file (secrets never, outside the workspaces only with your tap). `/auto <assistant> 2h` lets that assistant start tasks without asking for a while, **push and deploy included** (`/auto <assistant> 2h preparar` keeps them blocked; 12h at most, off after a restart; `/auto off <assistant>` ends it). The runner's own flags still apply: with `--dangerously-skip-permissions`, a started task can do anything your user can, so read the prompt before you tap.
+- **Sent:** machine name, agent and project (or folder) name of running and recent sessions, names of the projects tasks may use (configured, or already used with an agent), number of pending approvals, plan limits. Never titles, messages, commands or full paths.
+- **Tasks:** the assistant may propose a task (agent, workspace, prompt) or continue an earlier one. You see the whole prompt and tap to start it, **without publishing** (✅) or **with push and deploy** (🚀, that task only; the assistant can ask for it but only you grant it); only agents from your config and projects inside your configured workspaces are accepted, two at a time. A workspace that only groups projects (no `.git` of its own, repositories inside) is refused with the list of its projects, so each session is recorded in the right one; for a task that really spans several, the assistant asks for `name/*` and the approval says so. The agent is told to work on a new branch, `git push` fails inside a task approved without publishing, and its final answer goes back to the hub. What the task delivers with `agyh send` goes to your phone **and** to the hub, under the same rules as any other file (secrets never, outside the workspaces only with your tap). `/auto <assistant> 2h` lets that assistant start tasks without asking for a while, **push and deploy included** (`/auto <assistant> 2h preparar` keeps them blocked; 12h at most, off after a restart; `/auto off <assistant>` ends it). The runner's own flags still apply: with `--dangerously-skip-permissions`, a started task can do anything your user can, so read the prompt before you tap.
 - **Received:** approval requests. The whole text is shown on your phone; only your tap approves it. No answer, no chat channel or a text too long for one message is a denial, and autonomous mode never applies.
 
 The protocol is four calls with a bearer token: `POST /agyh/poll` (long poll, returns `{"approvals": [{"id", "from", "title", "text", "expires_in", "kind", "agent", "workspace", "continue"}]}`), `POST /agyh/tasks/<id>` with `{"ok", "result", "files"}`, `POST /agyh/tasks/<id>/files` with `{"name", "size"}` (returns `{"file_id", "url"}`; the file is then sent to that URL with `PUT`) and `POST /agyh/approvals/<id>` with `{"verdict": "approved"|"denied"}`. `https` is required except on loopback.
