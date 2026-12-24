@@ -3,13 +3,14 @@ package bridge
 import (
 	"context"
 	"errors"
-	"github.com/EliasOlie/agyh/internal/model"
+	"io"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/EliasOlie/agyh/internal/config"
+	"github.com/EliasOlie/agyh/internal/model"
 	vaultsync "github.com/EliasOlie/agyh/internal/sync"
 )
 
@@ -305,6 +306,109 @@ type runnerFunc func(ctx context.Context, dir string, argv []string) (string, er
 
 func (f runnerFunc) Run(ctx context.Context, dir string, argv []string) (string, error) {
 	return f(ctx, dir, argv)
+}
+
+type streamRunnerFunc func(ctx context.Context, dir string, argv []string, w io.Writer) (string, error)
+
+func (f streamRunnerFunc) Run(ctx context.Context, dir string, argv []string) (string, error) {
+	return f(ctx, dir, argv, nil)
+}
+
+func (f streamRunnerFunc) RunStream(ctx context.Context, dir string, argv []string, w io.Writer) (string, error) {
+	return f(ctx, dir, argv, w)
+}
+
+func TestRunningTailCancelAndHeartbeat(t *testing.T) {
+	b, st, _, _ := newBridge(t, 5)
+	ch := newFake("telegram")
+	b.AddChannel(ch)
+	m := waMarkup{}
+	ctx := context.Background()
+
+	ws := t.TempDir()
+	sess := model.Session{ID: "clauderun112233", Agent: "claude", Workspace: ws, Title: "Render ep2", UpdatedAt: time.Now()}
+	if err := st.Upsert(ctx, sess, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	b.liveSession = func(string, string) (LiveSession, bool) { return LiveSession{}, false }
+	b.runTimeout = 5 * time.Second
+	b.runWarnBefore = 0
+	b.runHeartbeat = 30 * time.Millisecond
+
+	started := make(chan struct{})
+	b.runner = streamRunnerFunc(func(ctx context.Context, dir string, argv []string, w io.Writer) (string, error) {
+		if w != nil {
+			_, _ = w.Write([]byte("frame 12/30 rendering\n"))
+		}
+		close(started)
+		<-ctx.Done()
+		return "frame 12/30 rendering\n", ctx.Err()
+	})
+
+	_ = b.Execute(ctx, m, "telegram", "/reply clauderu renderiza")
+	<-started
+
+	// /running lists the active task.
+	if out := b.Execute(ctx, m, "telegram", "/running"); !strings.Contains(out, "clauderu") || !strings.Contains(out, "Render ep2") {
+		t.Fatalf("/running = %s", out)
+	}
+	// /tail returns live output.
+	if out := b.Execute(ctx, m, "telegram", "/tail clauderu"); !strings.Contains(out, "frame 12/30 rendering") {
+		t.Fatalf("/tail = %s", out)
+	}
+	// Heartbeat fires while running.
+	waitFor(t, func() bool {
+		ch.mu.Lock()
+		defer ch.mu.Unlock()
+		return strings.Contains(strings.Join(ch.sent, "\n"), "ainda rodando")
+	})
+	// /cancel stops the task and broadcasts cancellation.
+	if out := b.Execute(ctx, m, "telegram", "/cancel clauderu"); !strings.Contains(out, "Cancelando") {
+		t.Fatalf("/cancel = %s", out)
+	}
+	waitFor(t, func() bool { return strings.Contains(ch.last(), "cancelada") })
+	waitFor(t, func() bool { return strings.Contains(b.Execute(ctx, m, "telegram", "/running"), "Nenhuma tarefa") })
+}
+
+func TestPendingShowsQueuedFollowupsAndCancelDropsThem(t *testing.T) {
+	b, st, _, _ := newBridge(t, 5)
+	m := waMarkup{}
+	ctx := context.Background()
+
+	ws := t.TempDir()
+	sess := model.Session{ID: "claudeq11223344", Agent: "claude", Workspace: ws, Title: "Avalon", UpdatedAt: time.Now()}
+	if err := st.Upsert(ctx, sess, nil); err != nil {
+		t.Fatal(err)
+	}
+	b.liveSession = func(agent, sessionID string) (LiveSession, bool) {
+		return LiveSession{PID: 9999, SessionID: sessionID, Status: "busy", Entrypoint: "cli"}, true
+	}
+
+	_ = b.Execute(ctx, m, "telegram", "/reply claudeq1 ajusta o volume")
+	if out := b.Execute(ctx, m, "telegram", "/pending"); !strings.Contains(out, "Queued follow-ups") || !strings.Contains(out, "ajusta o volume") {
+		t.Fatalf("/pending should show queued follow-up: %s", out)
+	}
+	if out := b.Execute(ctx, m, "telegram", "/cancel claudeq1"); !strings.Contains(out, "removido da fila") {
+		t.Fatalf("/cancel queued = %s", out)
+	}
+	if out := b.Execute(ctx, m, "telegram", "/pending"); !strings.Contains(out, "No pending approvals") {
+		t.Fatalf("/pending after cancel = %s", out)
+	}
+}
+
+func TestTelegramSessionMapPersistsViaStore(t *testing.T) {
+	b, st, _, _ := newBridge(t, 5)
+	tg1 := NewTelegram(nil, 1)
+	b.AddChannel(tg1)
+	tg1.rememberSession(777, "abcd1234")
+
+	// Simulate a brand new Telegram channel after bridge restart sharing the same SQLite store.
+	tg2 := NewTelegram(nil, 1)
+	tg2.setStore(st)
+	if got := tg2.sessionRefForReply(&tgMessage{MessageID: 777, Text: "part 1"}); got != "abcd1234" {
+		t.Fatalf("persisted sessionRefForReply = %q, want abcd1234", got)
+	}
 }
 
 func TestSaveSteersAwayFromDuplicates(t *testing.T) {

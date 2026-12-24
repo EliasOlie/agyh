@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFindLiveClaudeSession(t *testing.T) {
@@ -62,5 +63,40 @@ func TestFollowupQueueHTTP(t *testing.T) {
 	got2, err := client.PopFollowup(context.Background(), "claude", "abc123")
 	if err != nil || got2 != "" {
 		t.Fatalf("second PopFollowup = (%q, %v), want empty", got2, err)
+	}
+}
+
+func TestFindLiveAgyAndCodexSessions(t *testing.T) {
+	procs := []procInfo{
+		{PID: 501, Args: "/usr/local/bin/agy --conversation conv-123 -p hello"},
+		{PID: 502, Args: "node /usr/bin/codex exec resume codex-999 fix"},
+		{PID: 503, Args: "agy --dangerously-skip-permissions"},
+	}
+
+	if s, ok := findLiveProcessByArg(procs, "agy", "conv-123"); !ok || s.PID != 501 || !s.Busy() {
+		t.Fatalf("agy by arg: got (%+v, %v)", s, ok)
+	}
+	if s, ok := findLiveProcessByArg(procs, "codex", "codex-999"); !ok || s.PID != 502 || !s.Busy() {
+		t.Fatalf("codex by arg: got (%+v, %v)", s, ok)
+	}
+	if _, ok := findLiveProcessByArg(procs, "codex", "conv-123"); ok {
+		t.Fatal("codex must not match an agy process")
+	}
+
+	// Interactive agy detected by recently modified transcript.
+	agyDir := t.TempDir()
+	trPath := filepath.Join(agyDir, "brain", "conv-live", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(trPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(trPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if s, ok := findLiveAgyByTranscript(procs, agyDir, "conv-live", now); !ok || !s.Busy() {
+		t.Fatalf("agy by fresh transcript: got (%+v, %v)", s, ok)
+	}
+	if _, ok := findLiveAgyByTranscript(procs, agyDir, "conv-live", now.Add(2*time.Minute)); ok {
+		t.Fatal("stale transcript must not be treated as live")
 	}
 }

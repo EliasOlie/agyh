@@ -76,12 +76,16 @@ type Bridge struct {
 	protected []string
 	attached  attachments
 
-	// Live session detection and follow-up queue for active PC sessions.
+	// Live session detection, active background runs, and follow-up queue.
 	liveSession   func(agent, sessionID string) (LiveSession, bool)
 	runTimeout    time.Duration
 	runWarnBefore time.Duration
+	runHeartbeat  time.Duration
 	followMu      sync.Mutex
 	followups     map[string][]string
+	runsMu        sync.Mutex
+	runs          map[string]*activeRun
+	runSeq        atomic.Int64
 
 	mu       sync.RWMutex
 	channels []Channel
@@ -128,11 +132,16 @@ func New(o Options) *Bridge {
 	b.liveSession = findLiveSession
 	b.runTimeout = 3 * time.Hour
 	b.runWarnBefore = 10 * time.Minute
+	b.runHeartbeat = 30 * time.Minute
 	b.followups = make(map[string][]string)
+	b.runs = make(map[string]*activeRun)
 	return b
 }
 
 func (b *Bridge) AddChannel(c Channel) {
+	if tg, ok := c.(*Telegram); ok && b.store != nil {
+		tg.setStore(b.store)
+	}
 	b.mu.Lock()
 	b.channels = append(b.channels, c)
 	b.mu.Unlock()
@@ -359,6 +368,51 @@ func (b *Bridge) PopFollowup(agent, sessionID string) (string, bool) {
 		return "", false
 	}
 	return strings.Join(msgs, "\n\n"), true
+}
+
+// QueuedFollowup summarizes phone messages waiting for a busy PC session.
+type QueuedFollowup struct {
+	Agent     string
+	SessionID string
+	Messages  []string
+}
+
+// QueuedFollowups returns a snapshot of all queued follow-ups.
+func (b *Bridge) QueuedFollowups() []QueuedFollowup {
+	b.followMu.Lock()
+	defer b.followMu.Unlock()
+	out := make([]QueuedFollowup, 0, len(b.followups))
+	for k, msgs := range b.followups {
+		if len(msgs) == 0 {
+			continue
+		}
+		agent, sid, _ := strings.Cut(k, ":")
+		out = append(out, QueuedFollowup{
+			Agent:     agent,
+			SessionID: sid,
+			Messages:  append([]string(nil), msgs...),
+		})
+	}
+	return out
+}
+
+// CancelFollowup removes queued follow-ups whose session id matches ref (exact
+// or prefix).
+func (b *Bridge) CancelFollowup(ref string) (QueuedFollowup, bool) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return QueuedFollowup{}, false
+	}
+	b.followMu.Lock()
+	defer b.followMu.Unlock()
+	for k, msgs := range b.followups {
+		agent, sid, _ := strings.Cut(k, ":")
+		if sid == ref || strings.HasPrefix(sid, ref) || k == ref {
+			delete(b.followups, k)
+			return QueuedFollowup{Agent: agent, SessionID: sid, Messages: msgs}, true
+		}
+	}
+	return QueuedFollowup{}, false
 }
 
 func (b *Bridge) handlePopFollowup(w http.ResponseWriter, r *http.Request) {

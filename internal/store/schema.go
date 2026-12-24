@@ -73,6 +73,11 @@ CREATE TABLE IF NOT EXISTS pending_projects (
 	project   TEXT NOT NULL REFERENCES projects(name) ON DELETE CASCADE ON UPDATE CASCADE,
 	since     INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS telegram_msg_sessions (
+	msg_id      INTEGER PRIMARY KEY,
+	session_ref TEXT NOT NULL,
+	created_at  INTEGER NOT NULL
+);
 `
 
 // schemaVersion bumps when the index layout changes. Projects are user data
